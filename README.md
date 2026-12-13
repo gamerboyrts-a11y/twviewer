@@ -12,15 +12,15 @@ Live video (MVD hardware decode) • AAC audio • IRC chat
 
 </div>
 
-## Install TwViewer 1.0.8
+## Installation
 
-Choose one format for your New Nintendo 3DS, New Nintendo 3DS XL or New Nintendo 2DS XL.
-
-| HOME Menu | Homebrew Launcher |
-| --- | --- |
-| [Download the CIA](https://github.com/gamerboyrts-a11y/twviewer/releases/download/v1.0.8/twviewer.cia) | [Download the 3DSX](https://github.com/gamerboyrts-a11y/twviewer/releases/download/v1.0.8/twviewer.3dsx) |
+| CIA (Recommended) | 3DSX |
+| :---: | :---: |
 | <img src="https://github.com/gamerboyrts-a11y/twviewer/releases/download/v1.0.8/twviewer-cia-qr.png" width="228" height="228" alt="FBI QR code for TwViewer 1.0.8 CIA"> | <img src="https://github.com/gamerboyrts-a11y/twviewer/releases/download/v1.0.8/twviewer-3dsx-qr.png" width="228" height="228" alt="Download QR code for TwViewer 1.0.8 3DSX"> |
-| In FBI, choose **Remote Install → Scan QR Code**. The CIA updates the existing TwViewer installation. | Scan with your phone or use the download link. Copy `twviewer.3dsx` to `sd:/3ds/` and open it in Homebrew Launcher. |
+| [Download CIA](https://github.com/gamerboyrts-a11y/twviewer/releases/download/v1.0.8/twviewer.cia) | [Download 3DSX](https://github.com/gamerboyrts-a11y/twviewer/releases/download/v1.0.8/twviewer.3dsx) |
+| FBI → Remote Install → Scan QR Code | Copy to `sd:/3ds/` |
+
+The CIA version offers faster channel switching and shutdown.
 
 For sound, run the DSP1 homebrew once to install the console's DSP firmware.
 
