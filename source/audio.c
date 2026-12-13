@@ -1,5 +1,5 @@
 #include "audio.h"
-#include "log.h"
+#include "video.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
@@ -13,6 +13,7 @@
 
 /* ── state ─────────────────────────────────────────────────── */
 static struct {
+    bool dsp_initialized;
     bool ok;                 /* ndsp + decoder ready */
     AVCodecContext *ctx;
     AVPacket *pkt;
@@ -21,7 +22,6 @@ static struct {
     u8 *wmem[NUM_WBUFS];     /* linearAlloc'd PCM storage */
     int widx;
     int cur_rate;
-    u32 fed, played, dropped;
     bool compressor_enabled;  /* Dynamic range compression toggle */
     int volume_level;         /* 0=100%, 1=200%, 2=300% output gain */
     float envelope;           /* linked stereo peak detector */
@@ -38,7 +38,6 @@ void audio_set_compressor(bool enabled) {
         A.compressor_enabled = enabled;
         LightLock_Unlock(&A.compressor_lock);
     }
-    LOG("audio: compressor %s", enabled ? "ON" : "OFF");
 }
 
 void audio_set_volume_boost(bool enabled) {
@@ -54,7 +53,6 @@ void audio_set_volume_level(int level) {
         A.volume_level = level;
         LightLock_Unlock(&A.compressor_lock);
     }
-    LOG("audio: volume level %d%%", (level + 1) * 100);
 }
 
 bool audio_init(void)
@@ -66,30 +64,29 @@ bool audio_init(void)
 
     Result r = ndspInit();
     if (R_FAILED(r)) {
-        LOG("audio: ndspInit FAILED 0x%lx (dspfirm.cdc missing?)", r);
         return false;
     }
 
+    A.dsp_initialized = true;
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
-    if (!codec) { LOG("audio: no AAC decoder"); ndspExit(); return false; }
+    if (!codec) { audio_exit(); return false; }
 
     A.ctx = avcodec_alloc_context3(codec);
-    if (!A.ctx) { ndspExit(); return false; }
+    if (!A.ctx) { audio_exit(); return false; }
     A.ctx->thread_count = 1;
 
     if (avcodec_open2(A.ctx, codec, NULL) < 0) {
-        LOG("audio: avcodec_open2 FAILED");
-        avcodec_free_context(&A.ctx);
-        ndspExit();
+        audio_exit();
         return false;
     }
 
     A.pkt = av_packet_alloc();
     A.frame = av_frame_alloc();
+    if (!A.pkt || !A.frame) { audio_exit(); return false; }
 
     for (int i = 0; i < NUM_WBUFS; i++) {
         A.wmem[i] = (u8*)linearAlloc(WBUF_BYTES);
-        if (!A.wmem[i]) { LOG("audio: linearAlloc FAILED"); audio_exit(); return false; }
+        if (!A.wmem[i]) { audio_exit(); return false; }
     }
 
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
@@ -100,20 +97,24 @@ bool audio_init(void)
     A.cur_rate = 48000;
 
     A.ok = true;
-    LOG("audio: init OK (AAC via avcodec %d)", LIBAVCODEC_VERSION_MAJOR);
     return true;
 }
 
 void audio_exit(void)
 {
+    A.ok = false;
+    if (A.dsp_initialized) {
+        /* The DSP may still own queued linear buffers after the decoder exits. */
+        ndspChnReset(0);
+        ndspExit();
+        A.dsp_initialized = false;
+    }
     if (A.ctx) avcodec_free_context(&A.ctx);
     if (A.pkt) av_packet_free(&A.pkt);
     if (A.frame) av_frame_free(&A.frame);
     for (int i = 0; i < NUM_WBUFS; i++) {
         if (A.wmem[i]) { linearFree(A.wmem[i]); A.wmem[i] = NULL; }
     }
-    if (A.ok) { ndspChnReset(0); ndspExit(); }
-    A.ok = false;
 }
 
 void audio_reset(void)
@@ -198,20 +199,16 @@ static void process_audio_frame(s16 *samples, int n, int sample_rate)
 static void queue_frame(AVFrame *f)
 {
     int n = f->nb_samples;
-    if (n <= 0 || n * 4 > WBUF_BYTES) return;
+    if (!video_is_active() || n <= 0 || n > WBUF_BYTES / 4) return;
 
     ndspWaveBuf *b = &A.wbuf[A.widx];
     if (b->status == NDSP_WBUF_QUEUED || b->status == NDSP_WBUF_PLAYING) {
-        A.dropped++;
-        if ((A.dropped % 256) == 1)
-            LOG("audio: ring full, dropped=%lu", (unsigned long)A.dropped);
         return;
     }
 
     if (f->sample_rate > 0 && f->sample_rate != A.cur_rate) {
         A.cur_rate = f->sample_rate;
         ndspChnSetRate(0, (float)A.cur_rate);
-        LOG("audio: rate=%d ch=%d", A.cur_rate, f->ch_layout.nb_channels);
     }
 
     s16 *out = (s16*)A.wmem[A.widx];
@@ -245,28 +242,25 @@ static void queue_frame(AVFrame *f)
     b->data_vaddr = A.wmem[A.widx];
     b->nsamples = n;
     DSP_FlushDataCache(A.wmem[A.widx], n * 4);
+    if (!video_is_active()) return;
     ndspChnWaveBufAdd(0, b);
 
     A.widx = (A.widx + 1) % NUM_WBUFS;
-    A.played++;
-    if (A.played == 1)
-        LOG("audio: first PCM frame queued (%d samples @%d Hz)", n, A.cur_rate);
 }
 
 static void decode_packet(const u8 *data, int len)
 {
+    if (!video_is_active()) return;
     if (av_new_packet(A.pkt, len) < 0) return;
     memcpy(A.pkt->data, data, len);
 
     int rc = avcodec_send_packet(A.ctx, A.pkt);
     av_packet_unref(A.pkt);
     if (rc < 0) {
-        A.fed++;
-        if ((A.fed % 512) == 1) LOG("audio: send_packet rc=%d", rc);
         return;
     }
 
-    while (avcodec_receive_frame(A.ctx, A.frame) == 0)
+    while (video_is_active() && avcodec_receive_frame(A.ctx, A.frame) == 0)
         queue_frame(A.frame);
 }
 
@@ -274,12 +268,12 @@ void audio_feed_raw(const u8 *data, int len)
 {
     if (!A.ok || !data || len <= 0) return;
     /* CMAF carries AAC-LC 48 kHz stereo access units without ADTS. */
-    static u8 adts[16384];
+    static u8 adts[8191];
     if (len > (int)sizeof(adts) - 7) return;
     int frame_len = len + 7;
     adts[0] = 0xff;
     adts[1] = 0xf1; /* MPEG-4, AAC-LC, no CRC */
-    adts[2] = 0x4c | ((frame_len >> 11) & 0x03); /* 48 kHz, stereo */
+    adts[2] = 0x4c; /* 48 kHz, stereo */
     adts[3] = 0x80 | ((frame_len >> 11) & 0x03);
     adts[4] = (u8)(frame_len >> 3);
     adts[5] = (u8)((frame_len & 0x07) << 5) | 0x1f;
@@ -293,7 +287,7 @@ void audio_feed(const u8 *data, int len)
     if (!A.ok) return;
 
     /* Walk ADTS frames: 0xFFF sync, frame length in header bits 30-42 */
-    while (len >= 7) {
+    while (video_is_active() && len >= 7) {
         if (!(data[0] == 0xFF && (data[1] & 0xF0) == 0xF0)) {
             data++; len--;
             continue;

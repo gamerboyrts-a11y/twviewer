@@ -1,6 +1,11 @@
 #include "video.h"
-#include "log.h"
+#include "mvd_session.h"
 #include "audio.h"
+#include "compat.h"
+#include "worker.h"
+#include "transfer.h"
+#include "playlist.h"
+#include "h264.h"
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -18,6 +23,7 @@
 #define TEX_W    1024
 #define TEX_H    512
 #define NAL_MAX  (256*1024)
+#define INPUT_PAD 64  /* FFmpeg AV_INPUT_BUFFER_PADDING_SIZE */
 #define PES_MAX  (512*1024)
 #define APES_MAX (64*1024)
 #define SEG_MAX  (4*1024*1024)
@@ -31,8 +37,12 @@
 
 /* state */
 static struct {
-    volatile bool active;
-    bool   offline, has_frame, mvd_ok, tex_valid;
+    atomic_bool active, overlay, waiting_live, buffering, media_ready, recovering;
+    atomic_bool unsupported;
+    LightEvent stop;
+    Thread metadata;
+    bool initialized, texture_allocated;
+    bool   offline, has_frame, uploading, mvd_ok, tex_valid;
     Thread thread;               /* downloader */
     LightLock lock;
     u8    *outbuf;               /* MVD RGB565 output (linear, page aligned) */
@@ -42,13 +52,12 @@ static struct {
     Tex3DS_SubTexture subtex;
     C2D_Image         img;
     MVDSTD_Config     cfg;
-    int  vid_out_w, vid_out_h;   /* 16-aligned MVD buffer dims (stride) */
-    int  quality;                /* 0=160p, 1=360p, 2=360p ad-free */
+    AvcPicture staged_picture;   /* published with has_frame under lock */
+    int  quality;                /* VideoQuality, constant while workers run */
     char channel[48];
     char oauth[128];
     char client_id[48];
     char hls_url[4096];
-    char last_seg[2048];
     char usher_resolve[64];
     /* stream metadata (guarded by lock) */
     char meta_title[128];
@@ -58,15 +67,34 @@ static struct {
 } V;
 
 
-/* diagnostic counters — reset in video_start */
-static int  s_frame_count = 0;
-static int  s_upload_count = 0;
-static int  s_draw_count = 0;
-static bool s_got_real_frame = false;
-static u64  s_pace_tick = 0;     /* 30fps pacing target (system ticks) */
-static int  s_max_nal_size = 0;  /* max NAL size observed (for keyframe tracking) */
-static int  s_incomplete_count = 0;  /* INCOMPLETEPROCESSING hits */
+/* The hardware decoder still consumes every reference frame. Limit
+ * only 360p presentation, preserving fractional timestamp differences.
+ * A quarter-period margin absorbs rounded DTS. Reset excess credit after
+ * long frames to avoid presenting a burst. */
+static u64 s_pace_tick;
+static u64 s_frame_ticks = SYSCLOCK_ARM11 / 30;
+static u64 s_display_credit;
+static bool s_first_picture;
 
+static void reset_cadence(void) {
+    s_first_picture = true;
+    s_display_credit = 0;
+}
+
+static bool display_due(unsigned height) {
+    if (height != 360 || !quality_360(V.quality)) return true;
+    const u64 period = SYSCLOCK_ARM11 / 30;
+    if (s_first_picture) {
+        s_first_picture = false;
+        s_display_credit = period / 4;
+        return true;
+    }
+    s_display_credit += s_frame_ticks;
+    if (s_display_credit < period) return false;
+    s_display_credit -= period;
+    if (s_display_credit >= period) s_display_credit = period / 4;
+    return true;
+}
 
 /* bearer token helper — strips "PASS " / "oauth:" prefix */
 static const char *bearer_token(void) {
@@ -76,7 +104,20 @@ static const char *bearer_token(void) {
     return (t[0] && strcmp(t, "schmoopiie") != 0) ? t : NULL;
 }
 
-/* Let video_stop interrupt an in-flight HTTPS transfer immediately. */
+/* Shared only by the serial downloader requests. Metadata has a separate session. */
+static CURLM *s_downloads;
+static void video_wait(s64 ns) {
+    if (V.active) LightEvent_WaitTimeout(&V.stop, ns);
+}
+
+static void mark_offline(void) {
+    if (!V.active) return;
+    LightLock_Lock(&V.lock);
+    V.offline = true;
+    LightLock_Unlock(&V.lock);
+}
+
+/* Let video_stop interrupt an in-flight HTTPS transfer. */
 static int curl_abort_video(void *userdata, curl_off_t dltotal,
                             curl_off_t dlnow, curl_off_t ultotal,
                             curl_off_t ulnow) {
@@ -89,10 +130,14 @@ static int curl_abort_video(void *userdata, curl_off_t dltotal,
 /* curl write callback (growable buffer, geometric growth) */
 typedef struct { char *d; size_t len, cap; } Buf;
 static size_t cb(void *p, size_t s, size_t n, void *u) {
-    Buf *b = u; size_t in = s*n;
+    Buf *b = u;
+    if (!V.active || (s && n > SIZE_MAX / s)) return 0;
+    size_t in = s*n;
+    if (in > 1024*1024 - b->len) return 0;
     if (b->len+in+1 > b->cap) {
         size_t ncap = b->cap ? b->cap : 4096;
         while (ncap < b->len+in+1) ncap *= 2;
+        if (ncap > 1024*1024 + 1) ncap = 1024*1024 + 1;
         char *t = realloc(b->d, ncap);
         if (!t) return 0;
         b->d = t; b->cap = ncap;
@@ -105,19 +150,23 @@ static size_t cb(void *p, size_t s, size_t n, void *u) {
 /* make relative URL absolute using a base URL */
 static char *resolve_url(const char *url, const char *base_url) {
     if (!url || !url[0]) return NULL;
-    if (strncmp(url, "http", 4) == 0) return strdup(url);
-    char base[2048] = {0};
-    if (base_url) {
-        const char *last_slash = strrchr(base_url, '/');
-        if (last_slash) {
-            size_t l = (size_t)(last_slash - base_url) + 1;
-            if (l >= sizeof(base)) l = sizeof(base)-1;
-            strncpy(base, base_url, l);
-        }
-    }
-    char *full = malloc(2048);
+    if (!strncmp(url, "https://", 8) || !strncmp(url, "http://", 7))
+        return strdup(url);
+    const char *scheme = strstr(base_url, "://");
+    if (!scheme) return NULL;
+    const char *host = scheme + 3;
+    const char *path = host + strcspn(host, "/?#");
+    const char *end = path + strcspn(path, "?#");
+    if (*url == '/') end = url[1] == '/' ? scheme + 1 : path;
+    else while (end > path && end[-1] != '/') end--;
+    size_t prefix = (size_t)(end - base_url);
+    bool slash = end == path && *url != '/';
+    size_t n = strlen(url);
+    char *full = malloc(prefix + slash + n + 1);
     if (!full) return NULL;
-    snprintf(full, 2048, "%s%s", base, url);
+    memcpy(full, base_url, prefix);
+    if (slash) full[prefix++] = '/';
+    memcpy(full + prefix, url, n + 1);
     return full;
 }
 
@@ -128,6 +177,7 @@ static char *resolve_url(const char *url, const char *base_url) {
  * per-segment stutter).  Downloader thread only. */
 static CURL *s_curl_pl = NULL;
 static char *http_get(const char *url, const char *auth_hdr) {
+    if (!V.active) return NULL;
     if (!s_curl_pl) s_curl_pl = curl_easy_init();
     CURL *c = s_curl_pl;
     if (!c) return NULL;
@@ -148,6 +198,7 @@ static char *http_get(const char *url, const char *auth_hdr) {
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_PATH_AS_IS, 1L);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
 
     struct curl_slist *resolve_list = NULL;
@@ -166,16 +217,14 @@ static char *http_get(const char *url, const char *auth_hdr) {
     }
     if (headers) curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
 
-    CURLcode res = curl_easy_perform(c);
+    CURLcode res = transfer_run(&s_downloads, c, &V.active);
     if (headers) curl_slist_free_all(headers);
 
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
     if (resolve_list) curl_slist_free_all(resolve_list);
 
-    if (code != 200) {
-        LOG("http_get code=%ld curl=%d url=%.80s", code, (int)res, url);
-        LOG("http_get FAILED body(%.120s)", b.d ? b.d : "(null)");
+    if (!transfer_ok(res, code, b.len)) {
         free(b.d); return NULL;
     }
     return b.d;
@@ -186,7 +235,7 @@ static char *http_get(const char *url, const char *auth_hdr) {
 static bool fetch_hls_url(void) {
     /* Determine playerType based on quality setting */
     const char *player_type = "site";
-    if (V.quality == 2) player_type = "embed";  /* Ad-free mode uses embed token */
+    if (V.quality == QUAL_360P_ADFREE) player_type = "embed";  /* Ad-free mode uses embed token */
 
     char body[512];
     snprintf(body, sizeof(body),
@@ -212,7 +261,7 @@ static bool fetch_hls_url(void) {
     const char *tok = bearer_token();
     if (tok) {
         char ahdr[256];
-        snprintf(ahdr, sizeof(ahdr), "Authorization: Bearer %s", tok);
+        snprintf(ahdr, sizeof(ahdr), "Authorization: Bearer %.*s", (int)sizeof(V.oauth)-1, tok);
         h = curl_slist_append(h, ahdr);
     }
 
@@ -228,15 +277,13 @@ static bool fetch_hls_url(void) {
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, curl_abort_video);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, NULL);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-    CURLcode gql_res = curl_easy_perform(c);
+    CURLcode gql_res = transfer_run(&s_downloads, c, &V.active);
     long gql_code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &gql_code);
     curl_slist_free_all(h);
     curl_easy_cleanup(c);
-    LOG("vid: GQL curl=%d http=%ld resp(%.200s)", (int)gql_res, gql_code,
-        buf.d ? buf.d : "(null)");
 
-    if (!buf.d || !buf.d[0]) { free(buf.d); return false; }
+    if (!transfer_ok(gql_res, gql_code, buf.len) || !V.active) { free(buf.d); return false; }
 
     char sig[128] = {0}, token_raw[2048] = {0};
 
@@ -273,7 +320,6 @@ static bool fetch_hls_url(void) {
     free(buf.d);
 
     if (!sig[0] || !token_raw[0]) {
-        LOG("vid: GQL missing sig or token");
         return false;
     }
 
@@ -291,7 +337,6 @@ static bool fetch_hls_url(void) {
         }
         token_unesc[di] = 0;
     }
-    LOG("vid: token_unesc(%.60s...)", token_unesc);
 
     /* URL-encode the token */
     CURL *ce = curl_easy_init();
@@ -309,18 +354,23 @@ static bool fetch_hls_url(void) {
     }
     lc[o] = 0;
 
-    snprintf(V.hls_url, sizeof(V.hls_url),
+    int url_len = snprintf(V.hls_url, sizeof(V.hls_url),
         "https://usher.ttvnw.net/api/channel/hls/%s.m3u8"
-        "?sig=%s&token=%s&allow_source=true&allow_spectre=true&fast_breadcrumbs=true",
-        lc, sig, etok);
+        "?sig=%s&token=%s&allow_source=true&allow_spectre=true&fast_breadcrumbs=true%s",
+        lc, sig, etok, quality_360(V.quality) ? "&playlist_include_framerate=true" : "");
     curl_free(etok);
     curl_easy_cleanup(ce);
+    if (url_len < 0 || (size_t)url_len >= sizeof(V.hls_url)) return false;
 
+    /* A same-channel quality switch may retain the previous DNS result.
+     * A session refresh clears it before another attempt. */
+    if (V.usher_resolve[0]) return V.active;
     /* pre-resolve usher (3DS DNS is flaky with curl) */
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
+    if (!V.active) return false;
     if (getaddrinfo("usher.ttvnw.net", NULL, &hints, &res) == 0 && res) {
         char ip[32] = {0};
         inet_ntop(AF_INET, &((struct sockaddr_in*)res->ai_addr)->sin_addr,
@@ -328,12 +378,10 @@ static bool fetch_hls_url(void) {
         freeaddrinfo(res);
         snprintf(V.usher_resolve, sizeof(V.usher_resolve),
                  "usher.ttvnw.net:443:%s", ip);
-        LOG("vid: usher resolved to %s", ip);
     } else {
         V.usher_resolve[0] = 0;
     }
 
-    LOG("vid: hls_url=%.80s", V.hls_url);
     return true;
 }
 
@@ -362,8 +410,8 @@ static void json_copy_string(const char *src, char *dst, int dstsz) {
 }
 
 
-/* Fetch stream title / game / viewer count via GQL.  Downloader thread. */
-static void fetch_stream_meta(void) {
+/* Metadata never occupies the media connection or delays playlist polling. */
+static void fetch_stream_meta(CURLM **session) {
     char lc[48];
     int o = 0;
     for (int i = 0; V.channel[i] && o < (int)sizeof(lc)-1; i++) {
@@ -403,14 +451,13 @@ static void fetch_stream_meta(void) {
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, curl_abort_video);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, NULL);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-    CURLcode res = curl_easy_perform(c);
+    CURLcode res = transfer_run(session, c, &V.active);
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
     curl_slist_free_all(h);
     curl_easy_cleanup(c);
 
     if (res != CURLE_OK || code != 200) {
-        LOG("vid: meta GQL curl=%d http=%ld", (int)res, code);
         free(buf.d);
         return;
     }
@@ -420,7 +467,7 @@ static void fetch_stream_meta(void) {
     const char *tp = strstr(buf.d, "\"title\":\"");
     if (tp) json_copy_string(tp + 9, title, sizeof(title));
     const char *vp = strstr(buf.d, "\"viewersCount\":");
-    if (vp) viewers = atoi(vp + 15);
+    if (vp) viewers = atoi(vp + strlen("\"viewersCount\":"));
     const char *gp = strstr(buf.d, "\"displayName\":\"");
     if (gp) json_copy_string(gp + 15, game, sizeof(game));
     free(buf.d);
@@ -428,24 +475,39 @@ static void fetch_stream_meta(void) {
     if (!title[0] && viewers < 0) return;
 
     LightLock_Lock(&V.lock);
-    if (title[0]) strncpy(V.meta_title, title, sizeof(V.meta_title)-1);
-    if (game[0])  strncpy(V.meta_game, game, sizeof(V.meta_game)-1);
+    if (title[0]) memcpy(V.meta_title, title, sizeof(title));
+    if (game[0])  memcpy(V.meta_game, game, sizeof(game));
     if (viewers >= 0) V.meta_viewers = viewers;
     V.meta_dirty = true;
     LightLock_Unlock(&V.lock);
-    LOG("vid: meta \"%.40s\" game=%.24s viewers=%d", title, game, viewers);
 }
 
 
-/* Pick HLS variant URL from master m3u8 based on quality setting; fills out_w/out_h.
- * quality: 0=160p (284x160), 1=360p (640x360), 2=360p ad-free (640x360) */
+static void metadata_thread(void *arg) {
+    (void)arg;
+    CURLM *session = NULL;
+    u64 next = 0;
+    while (V.active) {
+        if (V.overlay && V.media_ready && svcGetSystemTick() >= next) {
+            fetch_stream_meta(&session);
+            next = svcGetSystemTick() + 60ULL * SYSCLOCK_ARM11;
+        }
+        video_wait(500000000LL);
+    }
+    if (session) curl_multi_cleanup(session);
+}
+
+
+/* Prefer a normal-rate feed at equal resolution. If only a faster
+ * feed exists, still pace decoding normally and cap 360p presentation. */
 static char *m3u8_lowest_variant(const char *body, const char *base_url,
                                  int *out_w, int *out_h, int quality) {
-    int target_w, target_h;
-    if (quality == 0) { target_w = 284; target_h = 160; }   /* 160p */
-    else              { target_w = 640; target_h = 360; }   /* 360p or 360p ad-free */
+    if (quality < 0 || quality >= QUAL_COUNT) return NULL;
+    bool low = quality == QUAL_160P || quality == QUAL_COMPAT;
+    int target_w = low ? 284 : 640;
+    int target_h = low ? 160 : 360;
     long best_dist = 0x7fffffff;
-    char best_url[1024] = {0};
+    char best_url[4096] = {0};
     int best_w = 0, best_h = 0;
     const char *p = body;
 
@@ -454,20 +516,29 @@ static char *m3u8_lowest_variant(const char *body, const char *base_url,
         const char *nl  = strchr(p, '\n');
         if (!nl) break;
         const char *rp = strstr(p, "RESOLUTION=");
-        if (rp && rp < nl) sscanf(rp + 11, "%dx%d", &rw, &rh);
+        int n = 0;
+        bool preferred = quality_360(quality) && playlist_standard_rate(p, nl);
+        if (rp && rp < nl && playlist_avc(p, nl)) {
+            const char *size = rp + 11;
+            if (sscanf(size, "%4dx%4d%n", &rw, &rh, &n) != 2 || size+n > nl ||
+                (size+n != nl && size[n] != ',' && size[n] != '\r'))
+                rw = rh = 0;
+        }
 
         nl++;
         while (*nl == '\r' || *nl == '\n' || *nl == ' ' || *nl == '\t') nl++;
         if (*nl && *nl != '#') {
             const char *eol = nl;
             while (*eol && *eol != '\r' && *eol != '\n') eol++;
-            if (rw > 0 && rh > 0 && eol > nl) {
+            bool fits = quality == QUAL_COMPAT ? (rw <= 320 && rh <= 160) :
+                                                 (rw <= 640 && rh <= 360);
+            if (fits && rw > 0 && rh > 0 && eol > nl &&
+                (size_t)(eol - nl) < sizeof(best_url)) {
                 /* distance from target resolution */
                 long dw = rw - target_w, dh = rh - target_h;
-                long dist = dw*dw + dh*dh;
+                long dist = 2*(dw*dw + dh*dh) - (preferred && rh == 360);
                 if (dist < best_dist) {
                     size_t l = (size_t)(eol - nl);
-                    if (l >= sizeof(best_url)) l = sizeof(best_url)-1;
                     best_dist = dist;
                     memcpy(best_url, nl, l);
                     best_url[l] = 0;
@@ -492,118 +563,14 @@ static char *m3u8_lowest_variant(const char *body, const char *base_url,
 }
 
 
-/* Pick the NEXT segment to play from the media m3u8 (parses #EXTINF: tags;
- * modern Twitch CDN URLs have no file extension).  Playing the segment
- * AFTER the last played one gives gap-free playback; if we fell out of the
- * playlist window, jump to one before the live edge.
- * In ad-free mode (quality=2), skip segments without ",live" suffix. */
-#define M3U8_MAX_SEGS 16
-static char *m3u8_init_url(const char *body, const char *base_url) {
-    const char *p = strstr(body, "#EXT-X-MAP:");
-    if (!p) return NULL;
-    const char *uri = strstr(p, "URI=\"");
-    if (!uri) return NULL;
-    uri += 5;
-    const char *end = strchr(uri, '\"');
-    if (!end || end <= uri) return NULL;
-    char raw[2048];
-    size_t n = (size_t)(end - uri);
-    if (n >= sizeof(raw)) n = sizeof(raw) - 1;
-    memcpy(raw, uri, n);
-    raw[n] = 0;
-    return resolve_url(raw, base_url);
-}
-
-static char *m3u8_pick_segment(const char *body, const char *base_url,
-                               const char *last_url) {
-    const char *starts[M3U8_MAX_SEGS];
-    int lens[M3U8_MAX_SEGS];
-    bool is_live[M3U8_MAX_SEGS];  /* Track if segment is live (not ad) */
-    int n = 0;
-    const char *p = body;
-    bool adfree = (V.quality == 2);
-
-    while ((p = strstr(p, "#EXTINF:"))) {
-        const char *nl = strchr(p, '\n');
-        if (!nl) break;
-
-        /* Check if this #EXTINF line contains ",live" (non-ad segment) */
-        bool seg_is_live = false;
-        if (adfree) {
-            const char *comma = strchr(p, ',');
-            if (comma && comma < nl) {
-                /* Check for ",live" between comma and newline */
-                const char *live_check = comma;
-                while (live_check < nl && *live_check) {
-                    if (strncmp(live_check, "live", 4) == 0) {
-                        seg_is_live = true;
-                        break;
-                    }
-                    live_check++;
-                }
-            }
-        } else {
-            seg_is_live = true;  /* In non-ad-free mode, accept all segments */
-        }
-
-        nl++;
-        while (*nl == '\r' || *nl == '\n') nl++;
-        if (*nl && *nl != '#') {
-            const char *eol = nl;
-            while (*eol && *eol != '\r' && *eol != '\n') eol++;
-            if (eol > nl) {
-                /* Skip ad segments in ad-free mode */
-                if (!adfree || seg_is_live) {
-                    if (n == M3U8_MAX_SEGS) {
-                        memmove((void*)starts, (void*)(starts+1),
-                                sizeof(starts[0])*(M3U8_MAX_SEGS-1));
-                        memmove(lens, lens+1, sizeof(lens[0])*(M3U8_MAX_SEGS-1));
-                        memmove(is_live, is_live+1, sizeof(is_live[0])*(M3U8_MAX_SEGS-1));
-                        n--;
-                    }
-                    starts[n] = nl;
-                    lens[n] = (int)(eol - nl);
-                    is_live[n] = seg_is_live;
-                    n++;
-                }
-            }
-        }
-        p = nl;
-    }
-
-    if (n == 0) {
-        if (adfree) {
-            LOG("vid: no live segments in m3u8 (ad filtering active)");
-        } else {
-            LOG("vid: no segments in m3u8 (%.200s)", body ? body : "(null)");
-        }
-        return NULL;
-    }
-
-    int pick = -1;
-    if (last_url && last_url[0]) {
-        for (int i = 0; i < n; i++) {
-            char tmp[2048];
-            int l = lens[i] < (int)sizeof(tmp)-1 ? lens[i] : (int)sizeof(tmp)-1;
-            memcpy(tmp, starts[i], l); tmp[l] = 0;
-            if (strstr(last_url, tmp)) { pick = i + 1; break; }
-        }
-    }
-    if (pick < 0)  pick = (n >= 2) ? n - 2 : 0;   /* (re)join near live edge */
-    if (pick >= n) return NULL;                    /* nothing new yet */
-
-    char urlbuf[2048];
-    int l = lens[pick] < (int)sizeof(urlbuf)-1 ? lens[pick] : (int)sizeof(urlbuf)-1;
-    memcpy(urlbuf, starts[pick], l); urlbuf[l] = 0;
-    return resolve_url(urlbuf, base_url);
-}
-
-
-/* ═════════════════ MPEG-TS demuxer ═════════════════ */
+/* MPEG-TS demuxer */
 static struct {
-    int  pmt_pid, vid_pid;
-    u8   pes[PES_MAX];
-    int  pes_len;
+    int  pmt_pid, vid_pid, video_cc;
+    /* A video NAL can span several PES payloads. Reserve a bounded
+     * prefix before the current PES for the previous unfinished NAL. */
+    u8 storage[NAL_MAX + PES_MAX];
+    u8 *pes;
+    int pes_len, tail;
     bool pes_valid;
     /* audio (AAC ADTS, stream_type 0x0F) */
     int  aud_pid;
@@ -613,70 +580,288 @@ static struct {
 } TS;
 
 static void ts_reset(void) {
+    TS.pes = TS.storage + NAL_MAX;
+    TS.tail = 0;
+    TS.video_cc = -1;
     TS.pmt_pid = -1; TS.vid_pid = -1; TS.pes_len = 0; TS.pes_valid = false;
     TS.aud_pid = -1; TS.apes_len = 0; TS.apes_valid = false;
 }
 
 
-/* Feed one NAL unit to MVD.  Port of the working Video_player_for_3DS
- * approach: MVDSTD_SetConfig before EVERY ProcessVideoFrame; sentinel
- * corner bytes detect real frame writes; INCOMPLETEPROCESSING keyframe
- * tails are resubmitted so the reference picture stays intact. */
-static void nal_feed(const u8 *data, int len) {
-    if (len <= 0) return;
-    if (len + 3 > NAL_MAX) {
-        LOG("nal: OVERSIZED len=%d (max=%d) quality=%d type=%d — SKIPPED",
-            len, NAL_MAX - 3, V.quality, data[0] & 0x1f);
+/* The decoder owns the parameter cache. Replay the matching SPS/PPS after
+ * a gap even if the next keyframe does not repeat the headers in-band. */
+typedef struct {
+    u8 bytes[1024];
+    unsigned len, id, sps;
+} SavedPps;
+
+static struct {
+    AvcPicture pic;
+    u8 sps[2048];
+    unsigned sps_len;
+    SavedPps pps[8];
+    unsigned next_pps, active_pps;
+    bool configured, synced;
+    unsigned unit_len;
+    bool has_slice;
+    u64 last_dts;
+    bool have_dts;
+} decoder;
+
+static void lose_picture(void) {
+    TS.tail = 0;
+    if (V.quality == QUAL_COMPAT && decoder.configured) compat_reset();
+    decoder.unit_len = 0;
+    decoder.has_slice = decoder.have_dts = false;
+    decoder.synced = decoder.configured = false;
+    reset_cadence();
+    s_pace_tick = 0;
+    V.recovering = true;
+}
+
+static void bad_video(void) {
+    lose_picture();
+}
+
+static void clear_parameters(void) {
+    lose_picture();
+    memset(&decoder, 0, sizeof(decoder));
+}
+
+static void incompatible_video(void) {
+    V.unsupported = true;
+    clear_parameters();
+}
+
+static void save_sps(const u8 *data, unsigned len) {
+    if (len == decoder.sps_len && !memcmp(decoder.sps, data, len)) return;
+    AvcPicture p;
+    if (len > sizeof(decoder.sps) || !avc_sps(data, len, &p)) {
+        incompatible_video();
         return;
     }
-    int type = data[0] & 0x1f;
-
-    /* track max NAL size for quality profiling */
-    if (len > s_max_nal_size) {
-        s_max_nal_size = len;
-        if (type == 5)  /* keyframe */
-            LOG("nal: new max keyframe size=%d quality=%d", len, V.quality);
+    /* The playlist alone cannot authorize a larger picture. Verify the
+     * coded stride, crop and reference count before configuring MVD. */
+    bool fits = p.width <= 640 && p.height <= 360 && p.stride <= 640 && p.rows <= 368;
+    if (V.quality == QUAL_COMPAT)
+        fits = p.width <= 320 && p.height <= 160 && p.stride <= 320 && p.rows <= 160;
+    if (!fits || p.stride > TEX_W || p.rows > TEX_H) {
+        incompatible_video();
+        return;
     }
+    clear_parameters();
+    V.unsupported = false;
+    decoder.pic = p;
+    memcpy(decoder.sps, data, len);
+    decoder.sps_len = len;
+}
 
-    /* mvdstdProcessVideoFrame wants the 3-byte 00 00 01 prefix */
-    V.nalbuf[0] = 0x00;
-    V.nalbuf[1] = 0x00;
-    V.nalbuf[2] = 0x01;
+static SavedPps *find_pps(unsigned id) {
+    for (unsigned i = 0; i < 8; ++i)
+        if (decoder.pps[i].len && decoder.pps[i].id == id) return &decoder.pps[i];
+    return NULL;
+}
+
+static void save_pps(const u8 *data, unsigned len) {
+    unsigned id, sps;
+    if (len > sizeof(decoder.pps[0].bytes) || !avc_pps(data, len, &id, &sps)) {
+        clear_parameters();
+        return;
+    }
+    SavedPps *slot = find_pps(id);
+    if (slot && slot->len == len && !memcmp(slot->bytes, data, len)) return;
+    if (!slot) slot = &decoder.pps[decoder.next_pps++ % 8];
+    if (decoder.configured && id == decoder.active_pps) lose_picture();
+    slot->len = len;
+    slot->id = id;
+    slot->sps = sps;
+    memcpy(slot->bytes, data, len);
+}
+
+static void configure_picture(void) {
+    const AvcPicture *p = &decoder.pic;
+    unsigned w = p->stride, h = p->rows;
+    mvdstdGenerateDefaultConfig(&V.cfg, w, h, w, h, NULL, NULL, NULL);
+    V.cfg.physaddr_outdata0 = osConvertVirtToPhys(V.outbuf);
+    V.outbuf[0] = V.outbuf[w*2-1] = 0x11;
+    V.outbuf[(h-1)*w*2] = V.outbuf[h*w*2-1] = 0x11;
+    GSPGPU_FlushDataCache(V.outbuf, w*h*2);
+}
+
+/* Resubmit only the unconsumed tail, while making forward progress.
+ * A partially consumed unit is completed before honoring a stop request. */
+static bool submit_nal(const u8 *data, unsigned len, bool slice, bool *ready) {
+    V.nalbuf[0] = V.nalbuf[1] = 0;
+    V.nalbuf[2] = 1;
     memcpy(V.nalbuf + 3, data, len);
-    int total = len + 3;
+    unsigned total = len + 3, left = total;
     GSPGPU_FlushDataCache(V.nalbuf, total);
-
-    Result cr = MVDSTD_SetConfig(&V.cfg);
-
-    MVDSTD_ProcessNALUnitOut po;
-    memset(&po, 0, sizeof(po));
-    Result r = mvdstdProcessVideoFrame(V.nalbuf, total, 0, &po);
-
-    /* Large keyframes (>~9KB) return INCOMPLETEPROCESSING — resubmit the
-     * unprocessed tail or the whole next second of P-frames smears. */
-    {
-        u32 pos = 0, left = (u32)total;
-        int guard = 0;
-        while (r == MVD_STATUS_INCOMPLETEPROCESSING &&
-               po.remaining_size > 0 && po.remaining_size < left &&
-               guard++ < 4) {
-            s_incomplete_count++;
-            if (s_incomplete_count == 1 || (s_incomplete_count % 100) == 0)
-                LOG("nal: INCOMPLETEPROCESSING #%d quality=%d len=%d",
-                    s_incomplete_count, V.quality, len);
-            pos  += left - po.remaining_size;
-            left  = po.remaining_size;
-            r = mvdstdProcessVideoFrame(V.nalbuf + pos, left, 0, &po);
-            if (s_frame_count < 3 || type == 5)
-                LOG("nal: cont +%lu mvd=0x%lx", (unsigned long)left, r);
+    for (unsigned call = 1; call <= 32; ++call) {
+        Result cr = MVDSTD_SetConfig(&V.cfg);
+        /* MVD may reject SetConfig until the parameter sets arrive. */
+        if (slice && (R_FAILED(cr) || cr == MVD_STATUS_BUSY)) {
+            return false;
         }
+        MVDSTD_ProcessNALUnitOut po = {0};
+        Result r = mvdstdProcessVideoFrame(V.nalbuf + (total - left), left, 0, &po);
+        if (r != MVD_STATUS_INCOMPLETEPROCESSING) {
+            if (!MVD_CHECKNALUPROC_SUCCESS(r)) {
+                return false;
+            }
+            *ready = r == MVD_STATUS_FRAMEREADY;
+            return true;
+        }
+        if (!po.remaining_size || po.remaining_size >= left) {
+            return false;
+        }
+        left = po.remaining_size;
+    }
+    return false;
+}
+
+static bool send_headers(SavedPps *pps) {
+    bool ignored;
+    if (!decoder.configured) {
+        configure_picture();
+        if (!submit_nal(decoder.sps, decoder.sps_len, false, &ignored)) return false;
+    }
+    if (!V.active || !submit_nal(pps->bytes, pps->len, false, &ignored)) return false;
+    decoder.active_pps = pps->id;
+    decoder.configured = true;
+    return true;
+}
+
+static void publish_picture(AvcPicture picture, const u8 *pixels) {
+    int w = picture.stride, h = picture.rows;
+    LightLock_Lock(&V.lock);
+    /* Publish complete pictures and exclude synchronous GX uploads. */
+    bool stage = !V.uploading;
+    if (stage) V.has_frame = false;
+    LightLock_Unlock(&V.lock);
+    if (stage) {
+        for (int row = 0; row < h; row++)
+            memcpy(V.stgbuf + row * TEX_W * 2, pixels + row * w * 2, w * 2);
+        LightLock_Lock(&V.lock);
+        V.staged_picture = picture;
+        V.has_frame = true;
+        V.recovering = false;
+        LightLock_Unlock(&V.lock);
+    }
+}
+
+static void pace_picture(void) {
+    const u64 tpf = s_frame_ticks;
+    u64 now = svcGetSystemTick();
+    if (s_pace_tick == 0 || now > s_pace_tick + SYSCLOCK_ARM11)
+        s_pace_tick = now;
+    s_pace_tick += tpf;
+    if (s_pace_tick > now) {
+        u64 dt = s_pace_tick - now;
+        video_wait((s64)(dt * 1000000000ULL / SYSCLOCK_ARM11));
+    }
+}
+
+/* Never lend buffers registered with the hardware decoder to FFmpeg.
+ * save_sps bounds both coded dimensions before accepting software slices. */
+static u8 compat_unit[NAL_MAX + INPUT_PAD] __attribute__((aligned(32)));
+static u16 compat_rgb[320 * 160] __attribute__((aligned(32)));
+
+static void software_picture(unsigned width, unsigned height) {
+    if (!V.active) return;
+    AvcPicture p = decoder.pic;
+    p.width = width;
+    p.height = height;
+    p.left = p.top = 0;
+    p.stride = (width + 15) & ~15u;
+    p.rows = (height + 15) & ~15u;
+    publish_picture(p, (const u8*)compat_rgb);
+    pace_picture();
+}
+
+/* Never submit an incomplete picture when a segment or slice is damaged. */
+static bool append_nal(const u8 *data, unsigned len) {
+    if (len > NAL_MAX - 4 || decoder.unit_len > NAL_MAX - 4 - len) {
+        lose_picture();
+        return false;
+    }
+    u8 *p = compat_unit + decoder.unit_len;
+    p[0] = p[1] = p[2] = 0;
+    p[3] = 1;
+    memcpy(p + 4, data, len);
+    decoder.unit_len += len + 4;
+    return true;
+}
+
+static void finish_picture(void) {
+    if (!decoder.has_slice || !V.active) return;
+    unsigned len = decoder.unit_len;
+    decoder.unit_len = 0;
+    decoder.has_slice = false;
+    memset(compat_unit + len, 0, INPUT_PAD);
+    if (!compat_decode(compat_unit, len, compat_rgb, decoder.pic.stride,
+                       decoder.pic.rows, software_picture)) {
+        lose_picture();
+    }
+}
+
+static void software_slice(const u8 *data, unsigned len, unsigned first, SavedPps *pps) {
+    if (!decoder.has_slice && first) { bad_video(); return; }
+    if (!decoder.configured || decoder.active_pps != pps->id) {
+        if (!compat_open()) { incompatible_video(); return; }
+        if (!append_nal(decoder.sps, decoder.sps_len) || !append_nal(pps->bytes, pps->len)) return;
+        decoder.configured = true;
+        decoder.active_pps = pps->id;
+    }
+    if (!append_nal(data, len)) return;
+    decoder.has_slice = true;
+    decoder.synced = true;
+}
+
+static void nal_feed(const u8 *data, int len) {
+    if (!V.active || len <= 0) return;
+    int type = data[0] & 31;
+    if (len > NAL_MAX - 3) {
+        if (type == 7 || type == 8) clear_parameters();
+        else if (type <= 5) lose_picture();
+        return;
+    }
+    if (type == 7 || type == 8 || type == 9) finish_picture();
+    if (type == 7) { save_sps(data, len); return; }
+    if (type == 8) { save_pps(data, len); return; }
+    if (type != 1 && type != 5) return; /* AUD, SEI and filler carry no pixels */
+
+    unsigned first, id;
+    if (!avc_slice(data, len, &first, &id)) { bad_video(); return; }
+    if (first == 0) {
+        finish_picture();
+        if (!V.active) return;
+    }
+    bool key = type == 5 && first == 0;
+    if (!decoder.synced && !key) { V.recovering = true; return; }
+    SavedPps *pps = find_pps(id);
+    if (!decoder.sps_len || !pps || pps->sps != decoder.pic.id ||
+        first >= (decoder.pic.stride / 16) * (decoder.pic.rows / 16)) {
+        bad_video();
+        return;
+    }
+    if (V.quality == QUAL_COMPAT) {
+        software_slice(data, len, first, pps);
+        return;
+    }
+    if ((!decoder.configured || decoder.active_pps != id) && !send_headers(pps)) {
+        lose_picture();
+        return;
     }
 
-    if (s_frame_count < 3 || (type == 5 && r != MVD_STATUS_FRAMEREADY))
-        LOG("nal: type=%d len=%d mvd=0x%lx cfg=0x%lx", type, len, r, cr);
-
-    if (MVD_CHECKNALUPROC_SUCCESS(r) && r == MVD_STATUS_FRAMEREADY) {
-        int w = V.vid_out_w, h = V.vid_out_h;
+    bool ready = false;
+    if (!V.active || !submit_nal(data, len, true, &ready)) {
+        lose_picture();
+        return;
+    }
+    if (!V.active) return;
+    if (key) decoder.synced = true;
+    if (ready) {
+        int w = decoder.pic.stride, h = decoder.pic.rows;
         GSPGPU_InvalidateDataCache(V.outbuf, w * h * 2);
 
         /* sentinel corners (0x11): changed => MVD wrote THIS frame */
@@ -685,22 +870,8 @@ static void nal_feed(const u8 *data, int len) {
                       V.outbuf[(w * h * 2) - (w * 2)] != 0x11 ||
                       V.outbuf[w * h * 2 - 1] != 0x11);
 
-        s_frame_count++;
-
-        if (wrote && (!s_got_real_frame || (s_frame_count % 300) == 0)) {
-            const u16 *px = (const u16*)V.outbuf;
-            const u16 *mid = (const u16*)(V.outbuf + (h/2) * w * 2);
-            if (!s_got_real_frame)
-                LOG("FIRST REAL FRAME #%d", s_frame_count);
-            s_got_real_frame = true;
-            LOG("PIXELS row0: %04x %04x %04x %04x", px[0],px[1],px[2],px[3]);
-            LOG("PIXELS mid: %04x %04x %04x %04x", mid[0],mid[1],mid[2],mid[3]);
-        }
-
         if (wrote) {
-            LightLock_Lock(&V.lock);
-            V.has_frame = true;
-            LightLock_Unlock(&V.lock);
+            if (display_due(decoder.pic.height)) publish_picture(decoder.pic, V.outbuf);
 
             /* re-arm sentinels for the next frame check */
             V.outbuf[0] = 0x11;
@@ -710,35 +881,50 @@ static void nal_feed(const u8 *data, int len) {
             GSPGPU_FlushDataCache(V.outbuf, w * h * 2);
         }
 
-        if (s_frame_count <= 3 || (s_frame_count % 300) == 0)
-            LOG("nal: FRAMEREADY #%d wrote=%d", s_frame_count, (int)wrote);
-
-        /* Pace decode to exactly 30fps with the system tick (fixed sleeps
-         * drift: too fast drains the buffer, too slow falls behind). */
-        if (wrote) {
-            const u64 tpf = SYSCLOCK_ARM11 / 30;
-            u64 now = svcGetSystemTick();
-            if (s_pace_tick == 0 || now > s_pace_tick + SYSCLOCK_ARM11)
-                s_pace_tick = now;
-            s_pace_tick += tpf;
-            if (s_pace_tick > now) {
-                u64 dt = s_pace_tick - now;
-                svcSleepThread((s64)(dt * 1000000000ULL / SYSCLOCK_ARM11));
-            }
-        }
+        if (wrote) pace_picture();
     }
 }
 
 
-/* Flush a completed video PES: split into NALs, feed each to MVD. */
-static void pes_flush(void) {
-    if (!TS.pes_valid || TS.pes_len < 9) return;
+/* A PES start is not an H.264 boundary. Amazon Music places the last
+ * bytes of its keyframe in the following PES, before that picture's AUD. */
+static void pes_flush(bool last) {
+    if (!TS.pes_valid) return;
+    if (TS.pes_len < 9 || 9 + TS.pes[8] >= TS.pes_len ||
+        TS.pes[0] || TS.pes[1] || TS.pes[2] != 1 ||
+        ((TS.pes[4] || TS.pes[5]) && 6 + (TS.pes[4] * 256 + TS.pes[5]) > TS.pes_len)) {
+        bad_video();
+        TS.pes_len = 0;
+        TS.pes_valid = false;
+        return;
+    }
     int hdr = 9 + TS.pes[8];
-    if (hdr >= TS.pes_len) return;
-    const u8 *h = TS.pes + hdr;
+    /* Prefer DTS because PTS jumps backwards for reordered B pictures.
+     * Honor 33-bit wrap and reject invalid marker bits and large gaps. */
+    int flags = TS.pes[7] >> 6;
+    int bytes = flags == 3 ? 10 : 5;
+    if (flags >= 2 && TS.pes[8] >= bytes) {
+        const u8 *t = TS.pes + 9 + bytes - 5;
+        if ((t[0] >> 4) == (flags == 3 ? 1 : 2) && (t[0] & t[2] & t[4] & 1)) {
+            u64 dts = ((u64)(t[0] & 14) << 29) | ((u64)t[1] << 22) |
+                      ((u64)(t[2] & 254) << 14) | ((u64)t[3] << 7) | (t[4] >> 1);
+            u64 delta = (dts - decoder.last_dts) & ((1ULL << 33) - 1);
+            if (decoder.have_dts && delta >= 1385 && delta <= 9000)
+                s_frame_ticks = delta * SYSCLOCK_ARM11 / 90000;
+            decoder.last_dts = dts;
+            decoder.have_dts = true;
+        }
+    }
+    u8 *h = TS.pes + hdr;
     int hlen = TS.pes_len - hdr;
+    if (TS.tail) {
+        h -= TS.tail;
+        hlen += TS.tail;
+        memmove(h, TS.storage, TS.tail);
+        TS.tail = 0;
+    }
     int i = 0;
-    while (i < hlen-3) {
+    while (V.active && i < hlen-3) {
         bool sc4 = (i+3 < hlen) &&
                    h[i]==0 && h[i+1]==0 && h[i+2]==0 && h[i+3]==1;
         bool sc3 = h[i]==0 && h[i+1]==0 && h[i+2]==1;
@@ -751,13 +937,22 @@ static void pes_flush(void) {
                 h[j]==0 && h[j+1]==0 && h[j+2]==0 && h[j+3]==1) break;
             j++;
         }
-        /* No further start code: LAST NAL — take ALL remaining bytes.
-         * (Stopping at hlen-2 truncated 2 bytes off every keyframe and
-         * corrupted the decoder's reference picture: gray video.) */
-        if (j >= hlen-2) j = hlen;
+        if (j >= hlen-2) {
+            if (!last) break;
+            j = hlen;
+        }
         nal_feed(h+start, j-start);
         i = j;
     }
+    if (!last && i < hlen && V.active) {
+        if (hlen - i > NAL_MAX) {
+            lose_picture();
+        } else {
+            TS.tail = hlen - i;
+            memmove(TS.storage, h+i, TS.tail);
+        }
+    }
+    if (last) finish_picture();
     TS.pes_len = 0; TS.pes_valid = false;
 }
 
@@ -766,14 +961,19 @@ static void pes_flush(void) {
 static void apes_flush(void) {
     if (!TS.apes_valid || TS.apes_len < 9) { TS.apes_len = 0; TS.apes_valid = false; return; }
     int hdr = 9 + TS.apes[8];
-    if (hdr < TS.apes_len)
+    if (hdr < TS.apes_len && decoder.synced)
         audio_feed(TS.apes + hdr, TS.apes_len - hdr);
     TS.apes_len = 0; TS.apes_valid = false;
 }
 
 
 static void ts_packet(const u8 *p) {
-    if (p[0] != 0x47) return;
+    if (p[0] != 0x47) {
+        TS.pes_valid = false;
+        TS.pes_len = 0;
+        bad_video();
+        return;
+    }
     int pid   = ((p[1]&0x1F)<<8) | p[2];
     bool pusi = (p[1]>>6) & 1;
     int afc   = (p[3]>>4) & 3;
@@ -782,41 +982,51 @@ static void ts_packet(const u8 *p) {
     if (!(afc & 1) || off >= 188) return;
     const u8 *pay = p+off; int plen = 188-off;
 
-    if (pid==0 && TS.pmt_pid<0) {
-        const u8 *s = pay+1+pay[0];
-        if (s[0]==0x00) {
-            const u8 *e = s+3+(((s[1]&0x0f)<<8)|s[2])-4;
-            const u8 *q = s+8;
-            while (q+3 < e) {
-                int pn = (q[0]<<8)|q[1];
-                int pp = ((q[2]&0x1f)<<8)|q[3];
-                if (pn) { TS.pmt_pid = pp; break; }
-                q += 4;
+    if ((pid == 0 && TS.pmt_pid < 0) || (pid == TS.pmt_pid && TS.vid_pid < 0)) {
+        /* Only parse complete single-packet program tables. */
+        if (!pusi || 1 + pay[0] + 3 > plen) return;
+        int start = 1 + pay[0];
+        const u8 *section = pay + start;
+        int size = 3 + (((section[1] & 0x0f) << 8) | section[2]);
+        if (size > plen - start || size < 12) return;
+        int end = size - 4; /* CRC */
+        if (pid == 0 && section[0] == 0) {
+            for (int i = 8; i + 4 <= end; i += 4) {
+                if (section[i] || section[i+1]) {
+                    TS.pmt_pid = ((section[i+2] & 0x1f) << 8) | section[i+3];
+                    break;
+                }
             }
-        }
-    } else if (pid==TS.pmt_pid && TS.vid_pid<0) {
-        const u8 *s = pay+1+pay[0];
-        if (s[0]==0x02) {
-            int sl  = ((s[1]&0x0f)<<8)|s[2];
-            int pil = ((s[10]&0x0f)<<8)|s[11];
-            const u8 *es = s+12+pil;
-            const u8 *e  = s+3+sl-4;
-            while (es+4 < e) {
-                int st = es[0];
-                int epid = ((es[1]&0x1f)<<8)|es[2];
-                if (st==0x1B && TS.vid_pid<0) TS.vid_pid = epid;      /* H.264 */
-                else if (st==0x0F && TS.aud_pid<0) TS.aud_pid = epid; /* AAC   */
-                es += 5 + (((es[3]&0x0f)<<8) | es[4]);
+        } else if (pid == TS.pmt_pid && section[0] == 2 && end >= 12) {
+            int i = 12 + (((section[10] & 0x0f) << 8) | section[11]);
+            while (i + 5 <= end) {
+                const u8 *es = section + i;
+                i += 5 + (((es[3] & 0x0f) << 8) | es[4]);
+                if (i > end) break;
+                int epid = ((es[1] & 0x1f) << 8) | es[2];
+                if (es[0] == 0x1B && TS.vid_pid < 0) TS.vid_pid = epid;
+                if (es[0] == 0x0F && TS.aud_pid < 0) TS.aud_pid = epid;
             }
         }
     } else if (pid==TS.vid_pid) {
-        if (pusi) pes_flush();
+        int cc = p[3] & 15;
+        bool discontinuity = (afc & 2) && p[4] && (p[5] & 0x80);
+        bool damaged = (p[1] & 0x80) || (p[3] & 0xc0);
+        if (!damaged && !discontinuity && TS.video_cc == cc) return;
+        if (damaged || discontinuity ||
+            (TS.video_cc >= 0 && cc != ((TS.video_cc+1) & 15))) {
+            TS.pes_len = 0;
+            TS.pes_valid = false;
+            bad_video();
+        }
+        TS.video_cc = cc;
+        if (damaged) return;
+        if (pusi) pes_flush(false);
         if (pusi) TS.pes_valid = true;
         if (TS.pes_valid) {
             int copy = plen;
             if (TS.pes_len+copy > PES_MAX) {
-                LOG("ts: PES OVERFLOW vid_pid=%d pes_len=%d+%d>%d quality=%d — DISCARDED",
-                    pid, TS.pes_len, copy, PES_MAX, V.quality);
+                lose_picture();
                 TS.pes_len = 0;
                 TS.pes_valid = false;
                 return;
@@ -832,8 +1042,6 @@ static void ts_packet(const u8 *p) {
         if (TS.apes_valid) {
             int copy = plen;
             if (TS.apes_len+copy > APES_MAX) {
-                LOG("ts: APES OVERFLOW aud_pid=%d apes_len=%d+%d>%d quality=%d — DISCARDED",
-                    pid, TS.apes_len, copy, APES_MAX, V.quality);
                 TS.apes_len = 0;
                 TS.apes_valid = false;
                 return;
@@ -848,13 +1056,13 @@ static void ts_packet(const u8 *p) {
 
 /* Twitch serves both MPEG-TS and fragmented MP4 HLS.  The 3DS decoder needs
  * Annex-B H.264 NAL units, so keep a small fMP4 parser for CMAF channels. */
+typedef struct { u32 scale, duration, size; } TrackDefaults;
+
 static struct {
+    TrackDefaults video, audio;
     int video_track;
     int audio_track;
     int nal_length_size;
-    u8  avc_config[2048];
-    int avc_config_len;
-    bool config_sent;
 } MP4;
 
 static u32 mp4_u32(const u8 *p) {
@@ -911,54 +1119,37 @@ static bool mp4_find_box(const u8 *data, size_t len, u32 wanted, int depth,
     return false;
 }
 
-static void mp4_read_avcc(const u8 *data, size_t len) {
-    if (!data || len < 7) return;
+/* Store only complete AVC parameter sets. avc3 may provide them in-band. */
+static bool mp4_read_avcc(const u8 *data, size_t len) {
+    if (!data || len < 7 || data[0] != 1) return false;
     MP4.nal_length_size = (data[4] & 3) + 1;
-    int pos = 5;
-    int sps_count = data[pos++] & 0x1f;
-    MP4.avc_config_len = 0;
-    for (int set = 0; set < sps_count && pos + 2 <= (int)len; set++) {
-        int n = (data[pos] << 8) | data[pos + 1]; pos += 2;
-        if (n <= 0 || pos + n > (int)len) return;
-        if (MP4.avc_config_len + n + 4 > (int)sizeof(MP4.avc_config)) return;
-        MP4.avc_config[MP4.avc_config_len++] = 0;
-        MP4.avc_config[MP4.avc_config_len++] = 0;
-        MP4.avc_config[MP4.avc_config_len++] = 0;
-        MP4.avc_config[MP4.avc_config_len++] = 1;
-        memcpy(MP4.avc_config + MP4.avc_config_len, data + pos, n);
-        MP4.avc_config_len += n;
-        pos += n;
+    size_t pos = 5;
+    for (int group = 0; group < 2; group++) {
+        if (pos >= len) return false;
+        int count = data[pos++] & (group == 0 ? 31 : 255);
+        for (int set = 0; set < count; set++) {
+            if (len - pos < 2) return false;
+            unsigned n = (data[pos] << 8) | data[pos + 1];
+            pos += 2;
+            if (!n || n > len - pos || (data[pos] & 31) != 7 + group) return false;
+            nal_feed(data + pos, (int)n);
+            pos += n;
+        }
     }
-    if (pos >= (int)len) return;
-    int pps_count = data[pos++];
-    for (int set = 0; set < pps_count && pos + 2 <= (int)len; set++) {
-        int n = (data[pos] << 8) | data[pos + 1]; pos += 2;
-        if (n <= 0 || pos + n > (int)len) return;
-        if (MP4.avc_config_len + n + 4 > (int)sizeof(MP4.avc_config)) return;
-        MP4.avc_config[MP4.avc_config_len++] = 0;
-        MP4.avc_config[MP4.avc_config_len++] = 0;
-        MP4.avc_config[MP4.avc_config_len++] = 0;
-        MP4.avc_config[MP4.avc_config_len++] = 1;
-        memcpy(MP4.avc_config + MP4.avc_config_len, data + pos, n);
-        MP4.avc_config_len += n;
-        pos += n;
-    }
-    MP4.config_sent = false;
+    return true;
 }
 
 static void mp4_parse_init(const u8 *data, size_t len) {
+    clear_parameters();
+    memset(&MP4, 0, sizeof(MP4));
+    MP4.video_track = MP4.audio_track = -1;
     const u8 *moov = NULL;
     size_t moov_len = 0;
     if (!mp4_find_box(data, len, mp4_type("moov"), 0, &moov, &moov_len)) {
-        LOG("vid: fMP4 init missing moov");
         return;
     }
 
-    MP4.video_track = -1;
-    MP4.audio_track = -1;
     MP4.nal_length_size = 4;
-    MP4.avc_config_len = 0;
-    MP4.config_sent = false;
     size_t pos = 0;
     u32 type;
     const u8 *trak;
@@ -973,10 +1164,22 @@ static void mp4_parse_init(const u8 *data, size_t len) {
             tkhd_len < 16 || hdlr_len < 12 || stsd_len < 8)
             continue;
 
-        int track_id = (tkhd[0] == 1) ? (int)mp4_u32(tkhd + 20) : (int)mp4_u32(tkhd + 12);
+        if (tkhd[0] == 1 && tkhd_len < 24) continue;
+        int track_id = (int)mp4_u32(tkhd + (tkhd[0] == 1 ? 20 : 12));
+        if (track_id <= 0) continue;
         u32 handler = mp4_u32(hdlr + 8);
-        if (handler == mp4_type("vide")) MP4.video_track = track_id;
-        if (handler == mp4_type("soun")) MP4.audio_track = track_id;
+        const u8 *mdhd;
+        size_t mdhd_len;
+        u32 scale = 0;
+        if (mp4_find_box(trak, trak_len, mp4_type("mdhd"), 0, &mdhd, &mdhd_len) &&
+            mdhd_len && mdhd_len >= (mdhd[0] == 1 ? 24u : 16u))
+            scale = mp4_u32(mdhd + (mdhd[0] == 1 ? 20 : 12));
+        if (handler == mp4_type("vide")) {
+            MP4.video.scale = scale;
+        } else if (handler == mp4_type("soun")) {
+            MP4.audio_track = track_id;
+            MP4.audio.scale = scale;
+        }
 
         int entries = (int)mp4_u32(stsd + 4);
         size_t ep = 8;
@@ -989,116 +1192,178 @@ static void mp4_parse_init(const u8 *data, size_t len) {
             if (child_off < esize) {
                 const u8 *avcc = NULL;
                 size_t avcc_len = 0;
-                if ((etype == mp4_type("avc1") || etype == mp4_type("avc3")) &&
+                if (handler == mp4_type("vide") &&
+                    (etype == mp4_type("avc1") || etype == mp4_type("avc3")) &&
                     mp4_find_box(stsd + ep + child_off, esize - child_off,
-                                 mp4_type("avcC"), 0, &avcc, &avcc_len))
-                    mp4_read_avcc(avcc, avcc_len);
+                                 mp4_type("avcC"), 0, &avcc, &avcc_len)) {
+                    if (mp4_read_avcc(avcc, avcc_len)) MP4.video_track = track_id;
+                    else { clear_parameters(); bad_video(); }
+                }
             }
             ep += esize;
         }
     }
-    LOG("vid: fMP4 init video_track=%d audio_track=%d nal=%d config=%d",
-        MP4.video_track, MP4.audio_track, MP4.nal_length_size, MP4.avc_config_len);
-}
-
-static void mp4_send_config(void) {
-    if (MP4.config_sent || MP4.avc_config_len <= 0) return;
-    size_t pos = 0;
-    while (pos + 4 < (size_t)MP4.avc_config_len) {
-        size_t nal_start = pos + 4;
-        size_t next = nal_start;
-        while (next + 3 < (size_t)MP4.avc_config_len &&
-               !(MP4.avc_config[next] == 0 && MP4.avc_config[next+1] == 0 &&
-                 MP4.avc_config[next+2] == 0 && MP4.avc_config[next+3] == 1))
-            next++;
-        size_t nal_end = (next + 3 < (size_t)MP4.avc_config_len) ? next :
-                         (size_t)MP4.avc_config_len;
-        if (nal_end > nal_start)
-            nal_feed(MP4.avc_config + nal_start, (int)(nal_end - nal_start));
-        if (nal_end == (size_t)MP4.avc_config_len) break;
-        pos = next;
+    const u8 *mvex;
+    size_t mvex_len;
+    if (mp4_find_box(moov, moov_len, mp4_type("mvex"), 0, &mvex, &mvex_len)) {
+        pos = 0;
+        while (mp4_next_box(mvex, mvex_len, &pos, &type, &trak, &trak_len, NULL)) {
+            if (type != mp4_type("trex") || trak_len < 24) continue;
+            int id = (int)mp4_u32(trak + 4);
+            TrackDefaults *t = id == MP4.video_track ? &MP4.video :
+                               id == MP4.audio_track ? &MP4.audio : NULL;
+            if (t) {
+                t->duration = mp4_u32(trak + 12);
+                t->size = mp4_u32(trak + 16);
+            }
+        }
     }
-    MP4.config_sent = true;
+    if (MP4.video_track < 0) incompatible_video();
 }
 
 static void mp4_decode_video_sample(const u8 *data, size_t len) {
     if (!data || !len) return;
-    mp4_send_config();
+    /* Check the complete sample before accepting any slices from it. */
     size_t pos = 0;
     int nbytes = MP4.nal_length_size > 0 ? MP4.nal_length_size : 4;
-    while (pos + (size_t)nbytes <= len) {
-        u32 n = 0;
-        for (int i = 0; i < nbytes; i++) n = (n << 8) | data[pos + i];
-        pos += nbytes;
-        if (n == 0 || n > len - pos) break;
-        nal_feed(data + pos, (int)n);
-        pos += n;
-    }
-}
-
-static void mp4_decode_traf(const u8 *traf, size_t traf_len,
-                            const u8 *moof, const u8 *segment, size_t segment_len,
-                            const u8 *mdat, size_t mdat_len) {
-    const u8 *tfhd = NULL, *trun = NULL;
-    size_t tfhd_len = 0, trun_len = 0;
-    if (!mp4_find_box(traf, traf_len, mp4_type("tfhd"), 0, &tfhd, &tfhd_len) ||
-        !mp4_find_box(traf, traf_len, mp4_type("trun"), 0, &trun, &trun_len) ||
-        tfhd_len < 8 || trun_len < 8)
-        return;
-
-    u32 tfhd_flags = mp4_u32(tfhd) & 0x00ffffff;
-    int track_id = (int)mp4_u32(tfhd + 4);
-    size_t tp = 8;
-    if (tfhd_flags & 0x000001) tp += 8;
-    if (tfhd_flags & 0x000002) tp += 4;
-    u32 default_duration = 0, default_size = 0;
-    if (tfhd_flags & 0x000008 && tp + 4 <= tfhd_len) { default_duration = mp4_u32(tfhd + tp); tp += 4; }
-    if (tfhd_flags & 0x000010 && tp + 4 <= tfhd_len) { default_size = mp4_u32(tfhd + tp); tp += 4; }
-    (void)default_duration;
-
-    u32 trun_flags = mp4_u32(trun) & 0x00ffffff;
-    u32 sample_count = mp4_u32(trun + 4);
-    size_t rp = 8;
-    const u8 *sample_data = mdat;
-    if (trun_flags & 0x000001) {
-        if (rp + 4 > trun_len) return;
-        int32_t offset = (int32_t)mp4_u32(trun + rp);
-        rp += 4;
-        if (offset < 0 || (size_t)offset >= segment_len) return;
-        sample_data = moof + offset;
-    }
-    if (trun_flags & 0x000004) rp += 4;
-    for (u32 i = 0; i < sample_count && rp <= trun_len; i++) {
-        if (trun_flags & 0x000100) rp += 4;
-        u32 sample_size = default_size;
-        if (trun_flags & 0x000200) {
-            if (rp + 4 > trun_len) return;
-            sample_size = mp4_u32(trun + rp); rp += 4;
+    for (int pass = 0; pass < 2; pass++) {
+        pos = 0;
+        while (V.active && pos < len) {
+            if ((size_t)nbytes > len - pos) { bad_video(); return; }
+            u32 n = 0;
+            for (int i = 0; i < nbytes; i++) n = (n << 8) | data[pos + i];
+            pos += nbytes;
+            if (!n || n > len - pos) { bad_video(); return; }
+            if (pass) nal_feed(data + pos, (int)n);
+            pos += n;
         }
-        if (trun_flags & 0x000400) rp += 4;
-        if (trun_flags & 0x000800) rp += 4;
-        if (sample_size == 0 || sample_data < segment ||
-            (size_t)(sample_data - segment) + sample_size > segment_len)
-            return;
-        if (track_id == MP4.video_track)
-            mp4_decode_video_sample(sample_data, sample_size);
-        else if (track_id == MP4.audio_track)
-            audio_feed_raw(sample_data, (int)sample_size);
-        sample_data += sample_size;
     }
+    finish_picture();
 }
 
-static void mp4_decode_moof(const u8 *moof, size_t moof_len,
-                            const u8 *moof_start, const u8 *data, size_t len,
-                            const u8 *mdat, size_t mdat_len) {
-    if (!moof || !mdat) return;
-    size_t tp = 0;
-    u32 type;
-    const u8 *p;
-    size_t plen, blen;
-    while (mp4_next_box(moof, moof_len, &tp, &type, &p, &plen, &blen)) {
-        if (type == mp4_type("traf")) {
-            mp4_decode_traf(p, plen, moof_start, data, len, mdat, mdat_len);
+/* Only the decoder uses this storage. Index samples in place to interleave
+ * tracks without heap allocations or another copy of the segment. */
+#define MP4_MAX_SAMPLES 1024
+typedef struct {
+    const u8 *data;
+    u32 size, duration;
+} Mp4Sample;
+typedef struct {
+    Mp4Sample samples[MP4_MAX_SAMPLES];
+    u32 count;
+} Mp4Track;
+static Mp4Track video_samples, audio_samples;
+
+static bool mp4_index_traf(const u8 *traf, size_t len, size_t moof_offset,
+                           const u8 *segment, size_t begin, size_t end, size_t *cursor) {
+    const u8 *tfhd;
+    size_t header;
+    if (!mp4_find_box(traf, len, mp4_type("tfhd"), 0, &tfhd, &header) || header < 8)
+        return false;
+    int id = (int)mp4_u32(tfhd + 4);
+    if (id <= 0) return false;
+    bool video = id == MP4.video_track;
+    if (!video && id != MP4.audio_track) return true;
+    Mp4Track *track = video ? &video_samples : &audio_samples;
+    TrackDefaults defaults = video ? MP4.video : MP4.audio;
+    u32 flags = mp4_u32(tfhd);
+    size_t pos = 8, base = moof_offset;
+    if (flags & 1) {
+        if (header < 16 || mp4_u32(tfhd + 8)) return false;
+        base = mp4_u32(tfhd + 12);
+        pos += 8;
+    }
+    if (flags & 2) pos += 4;
+    if (flags & 8) {
+        if (pos + 4 > header) return false;
+        defaults.duration = mp4_u32(tfhd + pos);
+        pos += 4;
+    }
+    if (flags & 16) {
+        if (pos + 4 > header) return false;
+        defaults.size = mp4_u32(tfhd + pos);
+        pos += 4;
+    }
+    if (flags & 32) pos += 4;
+    if (pos > header) return false;
+
+    pos = 0;
+    while (V.active && pos < len) {
+        const u8 *run;
+        size_t size;
+        u32 type;
+        if (!mp4_next_box(traf, len, &pos, &type, &run, &size, NULL)) return false;
+        if (type != mp4_type("trun")) continue;
+        if (size < 8) return false;
+        u32 f = mp4_u32(run);
+        u32 count = mp4_u32(run + 4);
+        if (count > MP4_MAX_SAMPLES - track->count) return false;
+        size_t rp = 8;
+        if (f & 1) {
+            if (size < 12) return false;
+            int64_t offset = (int64_t)base + (int32_t)mp4_u32(run + rp);
+            if (offset < (int64_t)begin || offset > (int64_t)end) return false;
+            *cursor = (size_t)offset;
+            rp += 4;
+        }
+        if (f & 4) rp += 4;
+        size_t stride = 4 * (!!(f & 0x100) + !!(f & 0x200) +
+                             !!(f & 0x400) + !!(f & 0x800));
+        if (rp > size || count * stride > size - rp) return false;
+        for (u32 i = 0; i < count; i++, rp += stride) {
+            u32 dur = (f & 0x100) ? mp4_u32(run + rp) : defaults.duration;
+            u32 bytes = (f & 0x200) ? mp4_u32(run + rp + ((f & 0x100) ? 4 : 0)) :
+                                       defaults.size;
+            if (!bytes || bytes > end - *cursor) return false;
+            track->samples[track->count++] = (Mp4Sample){segment + *cursor, bytes, dur};
+            *cursor += bytes;
+        }
+    }
+    return V.active;
+}
+
+static u64 sample_ticks(u32 duration, u32 scale, bool video) {
+    u64 ticks = scale ? (u64)duration * SYSCLOCK_ARM11 / scale : 0;
+    if (ticks >= SYSCLOCK_ARM11 / 65 && ticks <= SYSCLOCK_ARM11 / 10) return ticks;
+    return video ? SYSCLOCK_ARM11 / 30 : (u64)SYSCLOCK_ARM11 * 1024 / 48000;
+}
+
+static void mp4_decode_moof(const u8 *moof, size_t moof_len, size_t moof_offset,
+                            const u8 *data, const u8 *mdat, size_t mdat_len) {
+    size_t begin = (size_t)(mdat - data), cursor = begin;
+    video_samples.count = audio_samples.count = 0;
+    size_t pos = 0;
+    while (V.active && pos < moof_len) {
+        u32 type;
+        const u8 *p;
+        size_t plen;
+        if (!mp4_next_box(moof, moof_len, &pos, &type, &p, &plen, NULL)) {
+            bad_video();
+            return;
+        }
+        if (type == mp4_type("traf") &&
+            !mp4_index_traf(p, plen, moof_offset, data, begin, begin + mdat_len, &cursor)) {
+            if (V.active) bad_video();
+            return;
+        }
+    }
+    /* Give NDSP about 85 ms of audio ahead of paced video. Whole-track
+     * bursts starve the DSP, then overflow its ring on longer fragments. */
+    u32 vi = 0, ai = 0;
+    u64 vt = 0, at = 0;
+    while (V.active && (vi < video_samples.count || ai < audio_samples.count)) {
+        /* While waiting for an IDR, discard only audio whose video time
+         * has already passed. Restore the normal lead as soon as we sync. */
+        bool audio_due = decoder.synced ? at <= vt + SYSCLOCK_ARM11 / 12 : at < vt;
+        if (ai < audio_samples.count && (vi == video_samples.count || audio_due)) {
+            const Mp4Sample *a = &audio_samples.samples[ai++];
+            if (decoder.synced) audio_feed_raw(a->data, (int)a->size);
+            at += sample_ticks(a->duration, MP4.audio.scale, false);
+        } else {
+            const Mp4Sample *v = &video_samples.samples[vi++];
+            s_frame_ticks = sample_ticks(v->duration, MP4.video.scale, true);
+            mp4_decode_video_sample(v->data, v->size);
+            vt += s_frame_ticks;
         }
     }
 }
@@ -1110,9 +1375,12 @@ static void mp4_decode_fragment(const u8 *data, size_t len) {
     size_t plen, blen;
     const u8 *moof = NULL, *mdat = NULL;
     size_t moof_len = 0, mdat_len = 0;
-    while (pos < len) {
+    while (V.active && pos < len) {
         size_t box_pos = pos;
-        if (!mp4_next_box(data, len, &pos, &type, &p, &plen, &blen)) break;
+        if (!mp4_next_box(data, len, &pos, &type, &p, &plen, &blen)) {
+            bad_video();
+            return;
+        }
         if (type == mp4_type("moof")) {
             moof = p;
             moof_len = plen;
@@ -1121,13 +1389,13 @@ static void mp4_decode_fragment(const u8 *data, size_t len) {
             mdat = p;
             mdat_len = plen;
             if (moof) {
-                mp4_decode_moof(moof, moof_len, data + moof_pos,
-                                data, len, mdat, mdat_len);
+                mp4_decode_moof(moof, moof_len, moof_pos, data, mdat, mdat_len);
                 moof = NULL;
                 mdat = NULL;
             }
         }
     }
+    if (V.active && moof) bad_video();
 }
 
 static bool mp4_has_box(const u8 *data, size_t len, u32 wanted) {
@@ -1169,8 +1437,9 @@ static void seg_release(int idx) {
  * transfer instead of growing the buffer */
 typedef struct { u8 *d; size_t len, cap; } FixBuf;
 static size_t cb_fixed(void *p, size_t s, size_t n, void *u) {
-    FixBuf *b = u; size_t in = s*n;
-    if (b->len + in > b->cap) return 0;
+    FixBuf *b = u;
+    if (!V.active || (s && n > (b->cap - b->len) / s)) return 0;
+    size_t in = s*n;
     memcpy(b->d + b->len, p, in); b->len += in;
     return in;
 }
@@ -1180,17 +1449,19 @@ static size_t cb_fixed(void *p, size_t s, size_t n, void *u) {
 static CURL *s_curl_seg = NULL;
 static int download_segment(const char *url, size_t *out_len) {
     *out_len = 0;
+    if (!V.active) return -1;
     if (!s_curl_seg) s_curl_seg = curl_easy_init();
     CURL *c = s_curl_seg;
     if (!c) return -1;
     int slot = seg_acquire();
-    if (slot < 0) { LOG("vid: seg pool exhausted"); return -1; }
+    if (slot < 0) return -1;
     FixBuf b = { s_seg_pool[slot], 0, SEG_MAX };
     curl_easy_reset(c);
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, cb_fixed);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, curl_abort_video);
@@ -1198,11 +1469,10 @@ static int download_segment(const char *url, size_t *out_len) {
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
-    CURLcode res = curl_easy_perform(c);
+    CURLcode res = transfer_run(&s_downloads, c, &V.active);
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    if (code != 200 || b.len < 8) {
-        LOG("vid: seg dl code=%ld curl=%d len=%d", code, (int)res, (int)b.len);
+    if (!transfer_ok(res, code, b.len) || b.len < 8) {
         seg_release(slot);
         return -1;
     }
@@ -1212,10 +1482,11 @@ static int download_segment(const char *url, size_t *out_len) {
 
 /* Demux + decode one downloaded segment (decoder thread). */
 static void decode_segment(const u8 *data, size_t len, bool is_init) {
+    if (!V.active || !data || len < 8) return;
     if (is_init || (len >= 8 &&
         (memcmp(data + 4, "ftyp", 4) == 0 || memcmp(data + 4, "moov", 4) == 0))) {
         mp4_parse_init(data, len);
-        return;
+        if (is_init || !mp4_has_box(data, len, mp4_type("moof"))) return;
     }
     if ((len >= 8 && (memcmp(data + 4, "moof", 4) == 0 ||
                       memcmp(data + 4, "styp", 4) == 0)) ||
@@ -1227,38 +1498,47 @@ static void decode_segment(const u8 *data, size_t len, bool is_init) {
     /* Skip any ID3 header: find 3 consecutive TS sync bytes */
     size_t sync_off = 0;
     bool found = false;
-    for (size_t i = 0; i + 188*2 <= len; i++) {
+    for (size_t i = 0; i + 188*2 < len; i++) {
         if (data[i] == 0x47 && data[i+188] == 0x47 && data[i+376] == 0x47) {
             sync_off = i; found = true; break;
         }
     }
     if (!found) {
-        LOG("vid: no TS sync in segment (first bytes %02x %02x %02x %02x)",
-            data[0], data[1], data[2], data[3]);
+        bad_video();
         return;
     }
 
+    if (MP4.video_track > 0) {
+        clear_parameters();
+        memset(&MP4, 0, sizeof(MP4));
+    }
     ts_reset();
-    for (size_t i = sync_off; i + 188 <= len; i += 188)
+    if (!decoder.have_dts) s_frame_ticks = SYSCLOCK_ARM11 / 30;
+    for (size_t i = sync_off; V.active && i + 188 <= len; i += 188)
         ts_packet(data + i);
-    pes_flush();
+    if (!V.active) return;
+    pes_flush(true);
     apes_flush();
-    if (TS.vid_pid < 0)
-        LOG("vid: demux found no video PID (pmt=%d)", TS.pmt_pid);
+    if (TS.vid_pid < 0) {
+        bad_video();
+    }
 }
 
 /* 2-slot queue of pool slot indices: downloader produces, decoder consumes. */
-static struct { int slot; size_t len; bool is_init; } s_segq[SEG_QUEUE_DEPTH];
+static struct { int slot; size_t len; bool is_init, reset; } s_segq[SEG_QUEUE_DEPTH];
 static int s_segq_count = 0;
 static Thread s_dec_thread = NULL;
+static atomic_bool s_quality_stop;
+static bool s_process_mvd;  /* Set once before creating any playback workers. */
 
-static bool segq_push(int slot, size_t len, bool is_init) {
+static bool segq_push(int slot, size_t len, bool is_init, bool reset) {
     bool ok = false;
     LightLock_Lock(&s_segq_lock);
     if (s_segq_count < SEG_QUEUE_DEPTH) {
         s_segq[s_segq_count].slot = slot;
         s_segq[s_segq_count].len = len;
         s_segq[s_segq_count].is_init = is_init;
+        s_segq[s_segq_count].reset = reset;
         s_segq_count++;
         ok = true;
     }
@@ -1266,10 +1546,11 @@ static bool segq_push(int slot, size_t len, bool is_init) {
     return ok;
 }
 
-static int segq_pop(size_t *out_len, bool *out_is_init) {
+static int segq_pop(size_t *out_len, bool *out_is_init, bool *reset) {
     int slot = -1;
     LightLock_Lock(&s_segq_lock);
     if (s_segq_count > 0) {
+        *reset = s_segq[0].reset;
         slot = s_segq[0].slot;
         *out_len = s_segq[0].len;
         *out_is_init = s_segq[0].is_init;
@@ -1295,42 +1576,87 @@ static void segq_drain(void) {
     LightLock_Unlock(&s_segq_lock);
 }
 
-/* Decoder thread: drains the queue and feeds MVD (paced) — runs in
- * parallel with the downloader so the picture never freezes. */
+/* Give a channel change a short head start. Retain the full refill
+ * window after an underrun. Initialization data never waits. */
+static u64 refill_ticks(bool starting, int quality) {
+    if (!starting) return 2ULL * SYSCLOCK_ARM11;
+    /* Software decoding already queues pictures internally. */
+    return quality == QUAL_COMPAT ? 0 : SYSCLOCK_ARM11 / 4;
+}
+
 static void dec_thread_fn(void *arg) {
     (void)arg;
+    u64 empty_since = 0;
+    bool starting = true;
     while (V.active) {
         size_t len = 0;
-        bool is_init = false;
-        int slot = segq_pop(&len, &is_init);
+        bool is_init = false, reset = false;
+        int slot = segq_pop(&len, &is_init, &reset);
         if (slot < 0) {
-            svcSleepThread(15000000LL);
+            u64 now = svcGetSystemTick();
+            if (!empty_since) empty_since = now;
+            if (now - empty_since >= SYSCLOCK_ARM11 / 4) V.buffering = true;
+            video_wait(15000000LL);
             continue;
+        }
+        if (!is_init) {
+            if (V.buffering) {
+                u64 deadline = svcGetSystemTick() + refill_ticks(starting, V.quality);
+                while (V.active && svcGetSystemTick() < deadline) {
+                    LightLock_Lock(&s_segq_lock);
+                    bool ready = s_segq_count > 0;
+                    LightLock_Unlock(&s_segq_lock);
+                    if (ready || V.waiting_live) break;
+                    video_wait(15000000LL);
+                }
+                s_pace_tick = 0;
+                V.buffering = false;
+            }
+            if (reset && V.active) {
+                audio_reset();
+                lose_picture();
+            }
+            empty_since = 0;
+            starting = false;
         }
         decode_segment(s_seg_pool[slot], len, is_init);
         seg_release(slot);
     }
-    LOG("vid: decode thread exit");
+    /* With per-stream MVD, let the UI keep polling while a quality
+     * change releases the decoder. Nobody reuses buffers until our join.
+     * A process session stays open across all switches. */
+    if (!s_process_mvd && s_quality_stop && V.quality != QUAL_COMPAT && V.mvd_ok) {
+        mvdstdExit();
+        V.mvd_ok = false;
+    }
 }
 
+static bool queue_download(const char *url, bool init, bool reset) {
+    while (V.active && segq_full()) video_wait(30000000LL);
+    if (!V.active) return false;
+    size_t len;
+    int slot = download_segment(url, &len);
+    if (slot < 0) return false;
+    if (!V.active || (init && !mp4_has_box(s_seg_pool[slot], len, mp4_type("moov"))) ||
+        !segq_push(slot, len, init, reset)) {
+        seg_release(slot);
+        return false;
+    }
+    return true;
+}
 
-/* ═════════════════ downloader thread ═════════════════ */
-static void vid_thread(void *arg) {
-    (void)arg;
-    char variant_url[2048] = {0};
-    char init_url[2048] = {0};
-    bool init_queued = false;
+static void stream_session(PlaylistCursor *last) {
+    char *init_url = NULL;
+    bool map_changed = V.media_ready;
 
-    LOG("vid: fetching token for %s (cid=%.12s...)", V.channel, V.client_id);
     bool token_ok = false;
     for (int attempt = 0; attempt < 3 && V.active; attempt++) {
         if (fetch_hls_url()) { token_ok = true; break; }
-        LOG("vid: token attempt %d failed", attempt + 1);
-        svcSleepThread(400000000LL);
+        video_wait(400000000LL);
     }
+    if (!V.active) return;
     if (!token_ok) {
-        LOG("vid: fetch_hls_url FAILED");
-        LightLock_Lock(&V.lock); V.offline = true; LightLock_Unlock(&V.lock);
+        mark_offline();
         return;
     }
 
@@ -1338,130 +1664,111 @@ static void vid_thread(void *arg) {
     for (int attempt = 0; attempt < 3 && V.active && !master; attempt++) {
         master = http_get(V.hls_url, NULL);
         if (!master) {
-            LOG("vid: master attempt %d failed", attempt + 1);
-            svcSleepThread(400000000LL);
+            video_wait(400000000LL);
         }
     }
-    LOG("vid: master m3u8 %s len=%d",
-        master ? "OK" : "FAILED", master ? (int)strlen(master) : 0);
+    if (!V.active) { free(master); return; }
     if (!master) {
-        LightLock_Lock(&V.lock); V.offline = true; LightLock_Unlock(&V.lock);
+        mark_offline();
         return;
     }
 
-    int in_w = 0, in_h = 0;
-    char *var = m3u8_lowest_variant(master, V.hls_url, &in_w, &in_h, V.quality);
+    char *var = m3u8_lowest_variant(master, V.hls_url, NULL, NULL, V.quality);
     free(master);
     if (!var) {
-        LOG("vid: no variant in master m3u8");
-        LightLock_Lock(&V.lock); V.offline = true; LightLock_Unlock(&V.lock);
+        if (V.quality == QUAL_COMPAT) V.unsupported = true;
+        else mark_offline();
         return;
     }
-    strncpy(variant_url, var, sizeof(variant_url)-1);
-    free(var);
-    if (in_w <= 0 || in_h <= 0) { in_w = OUT_W; in_h = OUT_H; }
-    LOG("vid: variant=%.100s res=%dx%d", variant_url, in_w, in_h);
-
-    /* MVD config — Video_player_for_3DS recipe:
-     * dims MUST be 16-aligned (H.264 macroblocks) or SetConfig fails;
-     * GenerateDefaultConfig with NULL buffers then set physaddr manually;
-     * SetConfig is re-sent before every ProcessVideoFrame (in nal_feed). */
-    int out_w = in_w, out_h = in_h;
-    if (out_w % 16) out_w += 16 - out_w % 16;
-    if (out_h % 16) out_h += 16 - out_h % 16;
-    if (out_w > TEX_W) out_w = TEX_W;
-    if (out_h > TEX_H) out_h = TEX_H;
-    mvdstdGenerateDefaultConfig(&V.cfg, out_w, out_h, out_w, out_h,
-        NULL, NULL, NULL);
-    V.cfg.physaddr_outdata0 = osConvertVirtToPhys(V.outbuf);
-    LOG("vid: MVD cfg %dx%d (aligned from %dx%d) physaddr=0x%lx",
-        out_w, out_h, in_w, in_h, V.cfg.physaddr_outdata0);
-
-    /* arm sentinel corners */
-    V.outbuf[0] = 0x11;
-    V.outbuf[out_w * 2 - 1] = 0x11;
-    V.outbuf[(out_w * out_h * 2) - (out_w * 2)] = 0x11;
-    V.outbuf[out_w * out_h * 2 - 1] = 0x11;
-    GSPGPU_FlushDataCache(V.outbuf, out_w * out_h * 2);
-
-    /* buffer stride dims = aligned; DISPLAY dims = real video size
-     * (crops the padding columns).  UV: v=1.0 at first tile row. */
-    V.vid_out_w = out_w;
-    V.vid_out_h = out_h;
-    V.subtex = (Tex3DS_SubTexture){ in_w, in_h,
-        0.0f, 1.0f, (float)in_w/TEX_W, 1.0f - (float)in_h/TEX_H };
-
-    int seg_count = 0;
-    u64 last_meta_ms = 0;
+    char *variant_url = var;
+    unsigned failures = 0;
+    u64 last_progress = svcGetSystemTick();
     while (V.active) {
-        u64 now_ms = osGetTime();
-        if (last_meta_ms == 0 || now_ms - last_meta_ms > 60000) {
-            last_meta_ms = now_ms;
-            fetch_stream_meta();
-        }
-
+        while (V.active && segq_full()) video_wait(30000000LL);
+        if (!V.active) break;
         char *media = http_get(variant_url, NULL);
         if (!media) {
-            LOG("vid: media m3u8 fetch failed");
-            svcSleepThread(1000000000LL);
+            if (++failures >= 3) break;
+            video_wait(500000000LL);
             continue;
         }
-
-        /* CMAF/fMP4 playlists carry an initialization fragment separately. */
-        char *map_url = m3u8_init_url(media, variant_url);
-        if (map_url) {
-            if (strcmp(init_url, map_url) != 0) {
-                strncpy(init_url, map_url, sizeof(init_url)-1);
-                init_url[sizeof(init_url)-1] = 0;
-                init_queued = false;
+        PlaylistEntry entry;
+        PlaylistResult result = playlist_pick(media, V.quality == QUAL_360P_ADFREE, last, &entry);
+        V.waiting_live = result == PLAYLIST_FILTERED;
+        if (result != PLAYLIST_READY) {
+            free(media);
+            if (result == PLAYLIST_FILTERED) last_progress = svcGetSystemTick();
+            if (svcGetSystemTick() - last_progress > 20ULL * SYSCLOCK_ARM11) {
+                /* A restarted broadcast can reset its sequence to zero. */
+                memset(last, 0, sizeof(*last));
+                break;
             }
-            if (!init_queued) {
-                while (V.active && segq_full())
-                    svcSleepThread(30000000LL);
-                size_t init_len = 0;
-                int init_slot = download_segment(init_url, &init_len);
-                if (init_slot >= 0) {
-                    if (segq_push(init_slot, init_len, true)) {
-                        init_queued = true;
-                        LOG("vid: queued fMP4 init (%d KB)", (int)(init_len / 1024));
-                    } else {
-                        seg_release(init_slot);
-                    }
+            video_wait(300000000LL);
+            continue;
+        }
+        bool ok = true;
+        if (entry.map) {
+            char *map = resolve_url(entry.map, variant_url);
+            if (!map) ok = false;
+            else if (!init_url || strcmp(map, init_url)) {
+                ok = queue_download(map, true, false);
+                if (ok) {
+                    free(init_url);
+                    init_url = map;
+                    map = NULL;
+                    map_changed |= last->uri[0] != 0;
                 }
             }
-            free(map_url);
+            free(map);
+        } else if (init_url) {
+            free(init_url);
+            init_url = NULL;
+            map_changed = true;
         }
-
-        char *seg = m3u8_pick_segment(media, variant_url, V.last_seg);
-        free(media);
-
-        if (!seg) {                         /* nothing new at live edge */
-            svcSleepThread(300000000LL);
-            continue;
-        }
-
-        while (V.active && segq_full())     /* wait for a free slot */
-            svcSleepThread(30000000LL);
-        if (!V.active) { free(seg); break; }
-
-        size_t slen = 0;
-        int slot = download_segment(seg, &slen);
-        if (slot >= 0) {
-            strncpy(V.last_seg, seg, sizeof(V.last_seg)-1);
-            V.last_seg[sizeof(V.last_seg)-1] = 0;
+        char *seg = ok ? resolve_url(entry.uri, variant_url) : NULL;
+        if (seg && queue_download(seg, false, entry.discontinuity || map_changed)) {
+            strcpy(last->uri, entry.uri);  /* bounded by playlist_pick */
+            last->numbered = entry.numbered;
+            last->sequence = entry.sequence;
+            map_changed = false;
+            V.media_ready = true;
+            last_progress = svcGetSystemTick();
+            failures = 0;
+            LightLock_Lock(&V.lock);
+            V.offline = false;
+            LightLock_Unlock(&V.lock);
+        } else {
+            ++failures;
+            video_wait(300000000LL);
         }
         free(seg);
-
-        if (slot >= 0) {
-            seg_count++;
-            if (seg_count <= 3 || (seg_count % 30) == 0)
-                LOG("vid: seg #%d (%d KB) q=%d", seg_count,
-                    (int)(slen / 1024), s_segq_count);
-            if (!segq_push(slot, slen, false))
-                seg_release(slot);
-        }
+        free(media);
+        if (failures >= 3) break;
     }
-    LOG("vid: download thread exit");
+    free(init_url);
+    free(variant_url);
+}
+
+static void vid_thread(void *arg) {
+    (void)arg;
+    PlaylistCursor last = {0};
+    unsigned failures_since_data = 0;
+    while (V.active) {
+        u64 previous = last.sequence;
+        stream_session(&last);
+        if (last.sequence != previous) failures_since_data = 0;
+        if (!V.active || V.unsupported) break;
+        /* Restart from a fresh live playlist after a network outage. Avoid
+         * repeatedly requesting an expired segment or replaying old data. */
+        V.waiting_live = false;
+        /* Drop stale TCP and DNS cache entries only after all handles
+         * have been detached. This session belongs to the downloader. */
+        if (s_downloads) { curl_multi_cleanup(s_downloads); s_downloads = NULL; }
+        V.usher_resolve[0] = 0;
+        video_wait(V.media_ready && failures_since_data == 0 ? 1000000000LL : 10000000000LL);
+        ++failures_since_data;
+        if (!V.active) break;
+    }
 }
 
 
@@ -1470,35 +1777,33 @@ static void vid_thread(void *arg) {
 /* Call BEFORE C3D_Init — MVD must claim GPU resources before citro3d.
  * Returns false on old 3DS (no MVD hardware). */
 bool video_mvd_preinit(void) {
+    if (V.mvd_ok) return true;
     bool isNew = false;
     APT_CheckNew3DS(&isNew);
-    if (!isNew) { LOG("vid: old 3DS, no MVD"); return false; }
+    if (!isNew) return false;
     Result r = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264,
         MVD_OUTPUT_BGR565, MVD_DEFAULT_WORKBUF_SIZE, NULL);
-    if (R_FAILED(r)) { LOG("vid: mvdstdInit FAILED 0x%lx", r); return false; }
+    if (r != 0) return false;
     V.mvd_ok = true;
-    LOG("vid: mvdstdInit OK (pre-citro3d)");
     return true;
 }
 
 bool video_init(void) {
-    if (!V.mvd_ok) { LOG("vid: skipping init (preinit failed)"); return false; }
-
     LightLock_Init(&V.lock);
     LightLock_Init(&s_segq_lock);
+    LightEvent_Init(&V.stop, RESET_STICKY);
+    if (!V.mvd_ok) return false;
 
     V.outbuf = linearMemAlign(TEX_W * TEX_H * 2, 0x1000);
-    V.nalbuf = linearAlloc(NAL_MAX);
+    V.nalbuf = linearMemAlign(NAL_MAX + INPUT_PAD, 0x1000);
     V.stgbuf = linearAlloc(TEX_W * TEX_H * 2);
     if (!V.outbuf || !V.nalbuf || !V.stgbuf) {
-        LOG("vid: linearAlloc FAILED");
         return false;
     }
     for (int i = 0; i < SEG_POOL_N; i++) {
         s_seg_pool[i] = malloc(SEG_MAX);
         s_seg_used[i] = false;
         if (!s_seg_pool[i]) {
-            LOG("vid: seg pool alloc FAILED (slot %d)", i);
             return false;
         }
     }
@@ -1507,7 +1812,8 @@ bool video_init(void) {
     GSPGPU_FlushDataCache(V.outbuf, TEX_W * TEX_H * 2);
     GSPGPU_FlushDataCache(V.stgbuf, TEX_W * TEX_H * 2);
 
-    C3D_TexInit(&V.tex, TEX_W, TEX_H, GPU_RGB565);
+    if (!C3D_TexInit(&V.tex, TEX_W, TEX_H, GPU_RGB565)) return false;
+    V.texture_allocated = true;
     C3D_TexSetFilter(&V.tex, GPU_LINEAR, GPU_LINEAR);
     /* clear texture memory — fresh linear heap shows as white noise */
     memset(V.tex.data, 0, TEX_W * TEX_H * 2);
@@ -1517,120 +1823,173 @@ bool video_init(void) {
         0.0f, 1.0f, (float)OUT_W/TEX_W, 1.0f - (float)OUT_H/TEX_H };
     V.img = (C2D_Image){ &V.tex, &V.subtex };
     V.tex_valid = false;
-    V.vid_out_w = OUT_W;
-    V.vid_out_h = OUT_H;
 
     /* audio is optional — video keeps working without it */
-    if (!audio_init())
-        LOG("vid: continuing without audio");
+    audio_init();
 
-    LOG("vid: init OK");
+    s_process_mvd = mvd_session_enable();
+    V.initialized = true;
     return true;
 }
 
-void video_exit(void) {
-    video_stop();
-    audio_exit();
-    if (s_curl_pl)  { curl_easy_cleanup(s_curl_pl);  s_curl_pl  = NULL; }
+void video_request_stop(void) {
+    if (atomic_exchange(&V.active, false))
+        LightEvent_Signal(&V.stop);
+}
+
+void video_request_quality_stop(void) {
+    s_quality_stop = true;
+    video_request_stop();
+}
+
+/* Check once per display frame, without blocking or freeing handles.
+ * stop_workers still owns the final joins and resource cleanup. */
+bool video_stop_pending(void) {
+    return (s_dec_thread && threadJoin(s_dec_thread, 0) != 0) ||
+           (V.thread && threadJoin(V.thread, 0) != 0) ||
+           (V.metadata && threadJoin(V.metadata, 0) != 0);
+}
+
+static void close_downloads(void) {
+    V.usher_resolve[0] = 0;
+    if (!s_downloads) return;
+    curl_multi_cleanup(s_downloads);
+    s_downloads = NULL;
+}
+
+/* Only the main thread starts or stops a stream. Nothing is released until
+ * the last user of that resource has exited, including on failed startup. */
+static bool stop_workers(bool switching, bool same_channel) {
+    bool started = V.thread || s_dec_thread || V.metadata;
+    video_request_stop();
+    join_worker(&s_dec_thread);
+    s_quality_stop = false;
+    if (V.quality == QUAL_COMPAT && started) {
+        compat_close();
+    }
+    if (started && switching) {
+        audio_reset();
+    }
+    join_worker(&V.thread);
+    join_worker(&V.metadata);
+    if (!started) {
+        if (!same_channel) close_downloads();
+        V.buffering = false;
+        return false;
+    }
+
+    segq_drain();
+    if (s_curl_pl)  { curl_easy_cleanup(s_curl_pl);  s_curl_pl = NULL; }
     if (s_curl_seg) { curl_easy_cleanup(s_curl_seg); s_curl_seg = NULL; }
-    if (V.mvd_ok)  { mvdstdExit(); V.mvd_ok = false; }
-    if (V.outbuf)  { linearFree(V.outbuf); V.outbuf = NULL; }
-    if (V.nalbuf)  { linearFree(V.nalbuf); V.nalbuf = NULL; }
+    /* All requests have been detached and their workers joined. Keep
+     * only curl's bounded connection cache across a quality switch. */
+    if (!same_channel || !s_downloads) close_downloads();
+    V.has_frame = V.tex_valid = false;
+    V.unsupported = V.recovering = V.waiting_live = V.buffering = false;
+    return true;
+}
+
+static void shutdown_decoder(void) {
+    if (!V.mvd_ok) return;
+    /* No worker is left. Keep this one session and its fixed linear
+     * buffers for the next keyframe or the installed title's exit. */
+    if (s_process_mvd) return;
+    mvdstdExit();
+    V.mvd_ok = false;
+}
+
+void video_exit(void) {
+    stop_workers(false, false);
+    audio_exit();
+    shutdown_decoder();
+    V.initialized = false;
+    if (!V.mvd_ok) {
+        if (V.outbuf) { linearFree(V.outbuf); V.outbuf = NULL; }
+        if (V.nalbuf) { linearFree(V.nalbuf); V.nalbuf = NULL; }
+    }
     if (V.stgbuf)  { linearFree(V.stgbuf); V.stgbuf = NULL; }
     for (int i = 0; i < SEG_POOL_N; i++) {
         free(s_seg_pool[i]); s_seg_pool[i] = NULL; s_seg_used[i] = false;
     }
-    C3D_TexDelete(&V.tex);
+    if (V.texture_allocated) { C3D_TexDelete(&V.tex); V.texture_allocated = false; }
 }
 
-void video_start(const char *channel, const char *oauth_pass,
+/* MVD has already been initialized at app startup. After a switch,
+ * defer reinitialization until the next hardware playback request. */
+static bool prepare_decoder(int quality) {
+    if (quality == QUAL_COMPAT || V.mvd_ok) return true;
+    V.mvd_ok = video_mvd_preinit();
+    return V.mvd_ok;
+}
+
+bool video_start(const char *channel, const char *oauth_pass,
                  const char *client_id, int quality) {
-    video_stop();
-    audio_reset();
+    if (!V.initialized || quality < 0 || quality >= QUAL_COUNT) return false;
+    if (V.thread || s_dec_thread || V.metadata) video_stop(false);
+    if (!prepare_decoder(quality)) {
+        close_downloads();
+        return false;
+    }
+    LightEvent_Clear(&V.stop);
+    memset(&MP4, 0, sizeof(MP4));
+    /* Even a retained service needs fresh geometry, parameters and an
+     * IDR from this stream. Never publish the previous staged picture. */
+    memset(&V.cfg, 0, sizeof(V.cfg));
+    V.staged_picture = (AvcPicture){0};
+    ts_reset();
+    V.waiting_live = false;
     strncpy(V.channel,   channel,    sizeof(V.channel)-1);
     strncpy(V.oauth,     oauth_pass, sizeof(V.oauth)-1);
     strncpy(V.client_id, client_id,  sizeof(V.client_id)-1);
     V.quality = quality;
-    V.hls_url[0] = 0; V.last_seg[0] = 0;
+    V.hls_url[0] = 0; V.media_ready = false;
     V.has_frame = false; V.offline = false; V.active = true;
+    V.buffering = true;
     V.tex_valid = false;  /* Clear old frame so loading indicator works */
-    V.vid_out_w = OUT_W; V.vid_out_h = OUT_H;
+    memset(&decoder, 0, sizeof(decoder));
+    V.unsupported = false;
+    V.recovering = false;
     V.meta_title[0] = 0; V.meta_game[0] = 0;
     V.meta_viewers = 0; V.meta_dirty = false;
-    s_frame_count = 0; s_upload_count = 0; s_draw_count = 0;
-    s_got_real_frame = false;
     s_pace_tick = 0;
-    s_max_nal_size = 0;
-    s_incomplete_count = 0;
+    s_frame_ticks = SYSCLOCK_ARM11 / 30;
+    reset_cadence();
     segq_drain();
     /* both pipeline threads run on core 2 (New3DS extra core) */
-    s_dec_thread = threadCreate(dec_thread_fn, NULL, 64*1024, 0x19, 2, false);
-    V.thread     = threadCreate(vid_thread,    NULL, 128*1024, 0x1A, 2, false);
-    LOG("video_start: ch=%s dl=%p dec=%p",
-        V.channel, (void*)V.thread, (void*)s_dec_thread);
+    s_dec_thread = threadCreate(dec_thread_fn, NULL, quality == QUAL_COMPAT ? 192*1024 : 64*1024, 0x19, 2, false);
+    if (s_dec_thread) V.thread = threadCreate(vid_thread,    NULL, 128*1024, 0x1A, 2, false);
+    if (!s_dec_thread || !V.thread) {
+        stop_workers(true, false);
+        return false;
+    }
+    V.metadata = threadCreate(metadata_thread, NULL, 64*1024, 0x30, 2, false);
+    return true;
 }
 
-void video_stop(void) {
-    if (!V.active && !V.thread && !s_dec_thread) return;
-    V.active = false;
-    LOG("vid: video_stop called");
-    /* Wait for threads to exit before cleanup */
-    if (V.thread) {
-        threadJoin(V.thread, U64_MAX);
-        threadFree(V.thread);
-        V.thread = NULL;
-    }
-    if (s_dec_thread) {
-        threadJoin(s_dec_thread, U64_MAX);
-        threadFree(s_dec_thread);
-        s_dec_thread = NULL;
-    }
-    /* NOW safe to drain — decoder thread exited */
-    segq_drain();
-    /* Clean up curl handles to prevent stale connection state */
-    if (s_curl_pl) {
-        curl_easy_cleanup(s_curl_pl);
-        s_curl_pl = NULL;
-    }
-    if (s_curl_seg) {
-        curl_easy_cleanup(s_curl_seg);
-        s_curl_seg = NULL;
-    }
-    /* CRITICAL: Reset MVD hardware to prevent corruption on restart */
-    if (V.mvd_ok) {
-        mvdstdExit();
-        Result r = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264,
-            MVD_OUTPUT_BGR565, MVD_DEFAULT_WORKBUF_SIZE, NULL);
-        if (R_FAILED(r)) {
-            LOG("vid: mvdstdInit reinit FAILED 0x%lx", r);
-            V.mvd_ok = false;
-        } else {
-            LOG("vid: MVD reset OK");
-        }
-    }
-    LOG("vid: video_stop complete");
-    /* tex_valid intentionally NOT cleared — hold last frame on screen */
+void video_stop(bool same_channel) {
+    if (stop_workers(true, same_channel) && V.quality != QUAL_COMPAT)
+        shutdown_decoder();
 }
+
+void video_set_overlay(bool visible) { V.overlay = visible; }
+bool video_waiting_for_live(void) { return V.waiting_live && V.buffering; }
+bool video_buffering(void) { return V.buffering; }
+bool video_recovering(void) { return V.recovering && V.active; }
+bool video_unsupported(void) { return V.unsupported && V.active; }
 
 /* Call BEFORE C3D_FrameBegin (main thread): upload pending frame. */
 void video_upload_frame(void) {
     LightLock_Lock(&V.lock);
     bool ready = V.has_frame;
-    int w = V.vid_out_w, h = V.vid_out_h;
+    AvcPicture picture = V.staged_picture;
     if (ready) {
         V.has_frame = false;
-        /* MVD output is LINEAR raster.  Restride rows into stgbuf at
-         * TEX_W pitch, then let GX do the linear->tiled conversion. */
-        for (int row = 0; row < h && row < TEX_H; row++) {
-            memcpy(V.stgbuf + row * TEX_W * 2,
-                   V.outbuf + row * w * 2,
-                   (w <= TEX_W ? w : TEX_W) * 2);
-        }
+        V.uploading = true;
     }
     LightLock_Unlock(&V.lock);
     if (!ready) return;
 
-    int th = (h > 0 && h <= TEX_H) ? h : TEX_H;
+    int th = picture.rows;
     GSPGPU_FlushDataCache(V.stgbuf, TEX_W * th * 2);
     C3D_SyncDisplayTransfer(
         (u32*)V.stgbuf,   GX_BUFFER_DIM(TEX_W, th),
@@ -1640,10 +1999,15 @@ void video_upload_frame(void) {
         GX_TRANSFER_OUT_TILED(1)                       |
         GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
 
+    LightLock_Lock(&V.lock);
+    V.uploading = false;
+    LightLock_Unlock(&V.lock);
+    /* Update UVs only when the matching frame reaches the GPU. */
+    V.subtex = (Tex3DS_SubTexture){ picture.width, picture.height,
+        (float)picture.left/TEX_W, 1.0f - (float)picture.top/TEX_H,
+        (float)(picture.left + picture.width)/TEX_W,
+        1.0f - (float)(picture.top + picture.height)/TEX_H };
     V.tex_valid = true;
-    s_upload_count++;
-    if (s_upload_count == 1 || (s_upload_count % 300) == 0)
-        LOG("upload_frame: #%d %dx%d", s_upload_count, w, h);
 }
 
 /* Draw inside a C3D frame, scaled (aspect-fit) to the 400x240 top screen. */
@@ -1658,9 +2022,7 @@ void video_draw_top(float x, float y) {
     float dx = x + (400.0f - w * s) * 0.5f;
     float dy = y + (240.0f - h * s) * 0.5f;
     C2D_DrawImageAt(V.img, dx, dy, 0.5f, NULL, s, s);
-    s_draw_count++;
-    if (s_draw_count == 1)
-        LOG("draw_top: %dx%d scaled", (int)w, (int)h);
+
 }
 
 bool video_has_picture(void) {

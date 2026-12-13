@@ -4,18 +4,11 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdbool.h>
-#include <sys/socket.h>
-#include <netdb.h>
-#include <fcntl.h>
-#include <errno.h>
 
-#include "log.h"
+#include "chat.h"
+#include "worker.h"
+#include "transfer.h"
 #include <curl/curl.h>
-#include <mbedtls/ssl.h>
-#include <mbedtls/entropy.h>
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/error.h>
-#include <unistd.h>
 #include <sys/stat.h>
 #include <citro3d.h>
 #include <citro2d.h>
@@ -23,13 +16,7 @@
 #include "audio.h"
 #include <tex3ds.h>
 #include <malloc.h>
-#include <arpa/inet.h>
 #include <math.h>
-
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_JPEG
-#define STBI_NO_STDIO
-#include "stb_image.h"
 
 /* ── App defines ─────────────────────────────────────────── */
 #define CLIENT_ID       "kimne78kx3ncx6brgo4mv6wki5h1ko"  /* Twilight - for video playback */
@@ -38,21 +25,12 @@
 #define TOKEN_FILE      "/config/twitch_token.txt"
 #define SETTINGS_FILE   "/config/twitch_settings.txt"
 #define HISTORY_FILE    "/config/twitch_channels.txt"
-
-#define THUMB_REFRESH_S 30
-#define THUMB_W         400
-#define THUMB_H         225
-#define THUMB_TEX_W     512
-#define THUMB_TEX_H     256
+#define APP_LABEL       "TwViewer 1.0.8"
 
 #define TOP_W 400
 #define TOP_H 240
 #define BOT_W 320
 #define BOT_H 240
-
-#define IRC_HOST "irc.chat.twitch.tv"
-#define IRC_PORT 6697
-#define IRC_BUF  2048
 
 #define TAB_H          22
 #define CHAT_TOP       (TAB_H)
@@ -105,9 +83,8 @@
 
 /* ── Types ───────────────────────────────────────────────── */
 typedef enum { TAB_DISCOVER=0, TAB_CHAT=1, TAB_CHANNELS=2, TAB_SETTINGS=3 } TabID;
-typedef enum { QUAL_160P=0, QUAL_360P=1, QUAL_360P_ADFREE=2 } VideoQuality;
-#define QUAL_COUNT 3
-static const char *quality_labels[] = {"160p","360p","360p Ad-Free"};
+static const char *quality_labels[] = {"160p","360p","360p Ad-Free","160p Compatibility"};
+static const int quality_x[] = {4, 53, 102, 196, 320};
 typedef enum { STATE_WATCHING, STATE_ERROR, STATE_LOGIN_DEVICE } AppState;
 typedef struct { char nick[32]; char text[MAX_LINE_LEN]; } ChatLine;
 typedef struct {
@@ -138,10 +115,6 @@ typedef struct {
     char stream_title[128];
     char stream_game[64];
     int  viewer_count;
-    int  sock;
-    bool irc_connected;
-    char irc_buf[IRC_BUF];
-    int  irc_buf_len;
     ChatLine lines[MAX_LINES];
     int  line_head;
     int  line_count;
@@ -157,7 +130,7 @@ typedef struct {
     TabID    tab;
     char     status_msg[96];
     bool     show_overlay;
-    VideoQuality quality;
+    VideoQuality quality, saved_quality;
     char user_code[32];
     char verify_url[256];
     C3D_RenderTarget *top;
@@ -176,16 +149,11 @@ typedef struct {
         u64  start_tick;
     } dcf;
 
-    /* Live thumbnail */
-    C3D_Tex          thumb_tex;
-    Tex3DS_SubTexture thumb_st;
-    C2D_Image        thumb_img;
-    bool             thumb_loaded;
-    u64              thumb_last_tick;
-
     /* Video state tracking — separate from IRC */
     bool vid_ever_started;
     bool channel_loading;
+    bool keyboard_active, resume_pending, changing_quality;
+    char next_channel[48];
 
     /* Performance: cached text objects for static UI */
     struct {
@@ -193,7 +161,7 @@ typedef struct {
         C2D_Text display_label;
         C2D_Text quality_label;
         C2D_Text overlay_label;
-        C2D_Text quality_btns[3];
+        C2D_Text quality_btns[QUAL_COUNT];
         C2D_Text settings_tip;
         C2D_Text settings_footer;
         bool initialized;
@@ -210,7 +178,7 @@ typedef struct {
     u64  discover_last_fetch;
     bool discover_loading;
     char discover_status[96];
-    volatile bool discover_cancel;
+    atomic_bool discover_active;
     LightLock discover_lock;
     Thread discover_thread;
     bool audio_compressor;  /* Audio compression toggle */
@@ -218,7 +186,6 @@ typedef struct {
 } App;
 
 static App app;
-bool g_logging_enabled = false;
 
 /* ═══════════════════════════════════════════════════════════
  * UTILITY / DRAW HELPERS
@@ -242,17 +209,17 @@ static void init_text_cache(void) {
     C2D_TextFontParse(&app.text_cache.overlay_label, app.font, app.cache_tbuf, "Stream Info Overlay:");
     C2D_TextOptimize(&app.text_cache.overlay_label);
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < QUAL_COUNT; i++) {
         C2D_TextFontParse(&app.text_cache.quality_btns[i], app.font, app.cache_tbuf, quality_labels[i]);
         C2D_TextOptimize(&app.text_cache.quality_btns[i]);
     }
 
     C2D_TextFontParse(&app.text_cache.settings_tip, app.font, app.cache_tbuf,
-                      "Tip: Rejoin channel to apply quality change");
+                      "Try Compatibility if the picture looks distorted.");
     C2D_TextOptimize(&app.text_cache.settings_tip);
 
     C2D_TextFontParse(&app.text_cache.settings_footer, app.font, app.cache_tbuf,
-                      "L/R: Switch tabs | SELECT: Toggle overlay");
+                      APP_LABEL "    L/R  Tabs    SELECT  Overlay");
     C2D_TextOptimize(&app.text_cache.settings_footer);
 
     app.text_cache.initialized = true;
@@ -336,7 +303,7 @@ static void load_history(void) {
     while (fgets(line, sizeof(line), f) && app.history_count < MAX_HISTORY) {
         line[strcspn(line, "\r\n")] = 0;
         if (line[0]) {
-            strncpy(app.history[app.history_count].name, line, 47);
+            snprintf(app.history[app.history_count].name, 48, "%s", line);
             app.history[app.history_count].name[47] = 0;
             app.history[app.history_count].is_live = false;
             app.history[app.history_count].viewer_count = 0;
@@ -377,7 +344,7 @@ static void save_settings(void) {
     FILE *f = fopen(SETTINGS_FILE, "w");
     if (!f) return;
     fprintf(f, "channel:%s\nquality:%d\noverlay:%d\ncompressor:%d\nvolume_boost:%d\n",
-            app.channel, (int)app.quality, app.show_overlay ? 1 : 0,
+            app.channel, (int)app.saved_quality, app.show_overlay ? 1 : 0,
             app.audio_compressor ? 1 : 0, app.audio_volume_level);
     fclose(f);
 }
@@ -393,10 +360,10 @@ static void load_settings(void) {
     char line[128];
     while (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = 0;
-        if      (strncmp(line,"channel:", 8) == 0) strncpy(app.channel, line+8, 47);
+        if      (strncmp(line,"channel:", 8) == 0) snprintf(app.channel, sizeof(app.channel), "%.47s", line+8);
         else if (strncmp(line,"quality:", 8) == 0) {
-            int q = atoi(line+8);   /* old builds saved 2 = 480p; clamp */
-            if (q < 0 || q >= QUAL_COUNT) q = QUAL_360P;
+            int q = atoi(line+8);   /* Never restore a session-only mode. */
+            if (q < 0 || q >= QUAL_COMPAT) q = QUAL_360P;
             app.quality = (VideoQuality)q;
         }
         else if (strncmp(line,"overlay:", 8) == 0) app.show_overlay = atoi(line+8) != 0;
@@ -449,6 +416,7 @@ static void do_logout(void) {
     snprintf(app.nick,  sizeof(app.nick),  "justinfan%d",
              (int)(osGetTime()%90000+10000));
     app.logged_in = false;
+    chat_stop();
     set_status("Logged out");
 }
 
@@ -479,7 +447,7 @@ static int curl_abort_discover(void *userdata, curl_off_t dltotal,
                                curl_off_t ulnow) {
     (void)userdata; (void)dltotal; (void)dlnow;
     (void)ultotal; (void)ulnow;
-    return app.discover_cancel ? 1 : 0;
+    return app.discover_active ? 0 : 1;
 }
 
 static void discover_finish(DiscoverChannel channels[20], int count) {
@@ -555,7 +523,9 @@ static void discover_worker(void *arg) {
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLM *session = NULL;
+    CURLcode res = transfer_run(&session, curl, &app.discover_active);
+    if (session) curl_multi_cleanup(session);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(hdrs);
@@ -563,8 +533,6 @@ static void discover_worker(void *arg) {
 
     if (res != CURLE_OK || http_code < 200 || http_code >= 300 ||
         !buf.data || buf.len == 0) {
-        LOG("discover: request failed curl=%d http=%ld len=%d",
-            (int)res, http_code, (int)buf.len);
         discover_set_status(http_code, res, 0);
         free(buf.data);
         discover_finish(NULL, 0);
@@ -635,7 +603,6 @@ static void discover_worker(void *arg) {
     free(buf.data);
     discover_finish(channels, count);
     discover_set_status(http_code, res, count);
-    LOG("discover: fetched %d channels", count);
 }
 
 static void fetch_discover_channels(void) {
@@ -659,21 +626,17 @@ static void fetch_discover_channels(void) {
     }
     snprintf(request->oauth, sizeof(request->oauth), "%s", app.oauth);
 
-    if (app.discover_thread) {
-        threadJoin(app.discover_thread, U64_MAX);
-        threadFree(app.discover_thread);
-        app.discover_thread = NULL;
-    }
+    join_worker(&app.discover_thread);
 
     LightLock_Lock(&app.discover_lock);
-    app.discover_cancel = false;
+    app.discover_active = true;
     app.discover_loading = true;
     app.discover_count = 0;
     snprintf(app.discover_status, sizeof(app.discover_status), "Discover: Loading channels...");
     LightLock_Unlock(&app.discover_lock);
 
     app.discover_thread = threadCreate(discover_worker, request,
-                                       32*1024, 0x30, 1, false);
+                                       64*1024, 0x30, 2, false);
     if (!app.discover_thread) {
         free(request);
         discover_set_message("Could not start refresh thread");
@@ -696,122 +659,20 @@ static void open_discover_tab(void) {
  * CHAT / IRC
  * ═══════════════════════════════════════════════════════════ */
 
-static void chat_push(const char *nick, const char *text) {
+void chat_push(const char *nick, const char *text) {
     ChatLine *cl = &app.lines[app.line_head % MAX_LINES];
     strncpy(cl->nick, nick, 31); cl->nick[31] = 0;
-    strncpy(cl->text, text, MAX_LINE_LEN-1); cl->text[MAX_LINE_LEN-1] = 0;
-    app.line_head++;
+    size_t len = strnlen(text, MAX_LINE_LEN);
+    if (len == MAX_LINE_LEN) {
+        /* Don't split an emoji or another multibyte glyph at the edge. */
+        --len;
+        while (len && ((unsigned char)text[len] & 0xc0) == 0x80) --len;
+    }
+    memcpy(cl->text, text, len);
+    cl->text[len] = 0;
+    app.line_head = (app.line_head + 1) % MAX_LINES;
     if (app.line_count < MAX_LINES) app.line_count++;
     if (!app.scroll_locked) app.scroll_offset = 0;
-}
-
-/* ── TLS globals for IRC ─────────────────────────────────── */
-static mbedtls_ssl_context     g_ssl;
-static mbedtls_ssl_config      g_conf;
-static mbedtls_entropy_context g_entropy;
-static mbedtls_ctr_drbg_context g_ctr_drbg;
-static bool g_tls_ok = false;
-
-static int tls_send(void *ctx, const unsigned char *buf, size_t len) {
-    int r = send(*(int*)ctx, (const char*)buf, len, 0);
-    return r < 0 ? -1 : r;
-}
-static int tls_recv(void *ctx, unsigned char *buf, size_t len) {
-    int r = recv(*(int*)ctx, (char*)buf, len, 0);
-    if (r < 0) return (errno==EAGAIN||errno==EWOULDBLOCK)
-               ? MBEDTLS_ERR_SSL_WANT_READ : -1;
-    return r;
-}
-
-static bool irc_connect(void) {
-    struct addrinfo hints = {0}, *res = NULL;
-    hints.ai_family   = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    char port[8];
-    snprintf(port, sizeof(port), "%d", IRC_PORT);
-    if (getaddrinfo(IRC_HOST, port, &hints, &res) != 0) {
-        LOG("IRC DNS failed"); set_status("DNS failed"); return false;
-    }
-    app.sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (app.sock < 0) {
-        freeaddrinfo(res); LOG("IRC socket error"); set_status("Socket error"); return false;
-    }
-    if (connect(app.sock, res->ai_addr, res->ai_addrlen) < 0) {
-        freeaddrinfo(res); close(app.sock); app.sock = -1;
-        LOG("IRC connect failed errno=%d", errno); set_status("Connect failed"); return false;
-    }
-    freeaddrinfo(res);
-
-    if (g_tls_ok) {
-        mbedtls_ssl_free(&g_ssl); mbedtls_ssl_config_free(&g_conf);
-        mbedtls_entropy_free(&g_entropy); mbedtls_ctr_drbg_free(&g_ctr_drbg);
-        g_tls_ok = false;
-    }
-    mbedtls_ssl_init(&g_ssl);        mbedtls_ssl_config_init(&g_conf);
-    mbedtls_entropy_init(&g_entropy); mbedtls_ctr_drbg_init(&g_ctr_drbg);
-    mbedtls_ctr_drbg_seed(&g_ctr_drbg, mbedtls_entropy_func, &g_entropy, NULL, 0);
-    mbedtls_ssl_config_defaults(&g_conf, MBEDTLS_SSL_IS_CLIENT,
-                                MBEDTLS_SSL_TRANSPORT_STREAM,
-                                MBEDTLS_SSL_PRESET_DEFAULT);
-    mbedtls_ssl_conf_authmode(&g_conf, MBEDTLS_SSL_VERIFY_NONE);
-    mbedtls_ssl_conf_rng(&g_conf, mbedtls_ctr_drbg_random, &g_ctr_drbg);
-    mbedtls_ssl_setup(&g_ssl, &g_conf);
-    mbedtls_ssl_set_hostname(&g_ssl, IRC_HOST);
-    mbedtls_ssl_set_bio(&g_ssl, &app.sock, tls_send, tls_recv, NULL);
-    LOG("IRC TCP connected, starting TLS handshake");
-    int tls_ret = mbedtls_ssl_handshake(&g_ssl);
-    if (tls_ret != 0) {
-        close(app.sock); app.sock = -1;
-        mbedtls_ssl_free(&g_ssl); mbedtls_ssl_config_free(&g_conf);
-        mbedtls_entropy_free(&g_entropy); mbedtls_ctr_drbg_free(&g_ctr_drbg);
-        LOG("IRC TLS handshake failed: -0x%04X", (unsigned)(-tls_ret));
-        set_status("TLS err -0x%04X", (unsigned)(-tls_ret)); return false;
-    }
-    LOG("IRC TLS ok, sending auth");
-    g_tls_ok = true;
-    fcntl(app.sock, F_SETFL, O_NONBLOCK);
-
-    char msg[256];
-    if (app.logged_in) {
-        snprintf(msg, sizeof(msg), "%s\r\n", app.oauth);
-        mbedtls_ssl_write(&g_ssl, (const unsigned char*)msg, strlen(msg));
-    }
-    snprintf(msg, sizeof(msg), "NICK %s\r\n", app.nick);
-    mbedtls_ssl_write(&g_ssl, (const unsigned char*)msg, strlen(msg));
-    snprintf(msg, sizeof(msg), "JOIN %s\r\n", app.channel);
-    mbedtls_ssl_write(&g_ssl, (const unsigned char*)msg, strlen(msg));
-    app.irc_connected = true;
-    app.irc_buf_len   = 0;
-    set_status("Connected to %s", app.channel);
-    chat_push("System", "Joined channel!");
-    return true;
-}
-
-/*
- * irc_disconnect: tears down IRC only.
- * Does NOT touch video — video runs independently.
- */
-static void irc_disconnect(void) {
-    if (g_tls_ok) {
-        mbedtls_ssl_close_notify(&g_ssl);
-        mbedtls_ssl_free(&g_ssl); mbedtls_ssl_config_free(&g_conf);
-        mbedtls_entropy_free(&g_entropy); mbedtls_ctr_drbg_free(&g_ctr_drbg);
-        g_tls_ok = false;
-    }
-    if (app.sock >= 0) { close(app.sock); app.sock = -1; }
-    app.irc_connected = false;
-    app.irc_buf_len   = 0;
-}
-
-static bool irc_send_msg(const char *text) {
-    if (!app.irc_connected || !g_tls_ok) return false;
-    if (!app.logged_in) { chat_push("System","Login to send messages"); return false; }
-    char msg[256];
-    snprintf(msg, sizeof(msg), "PRIVMSG %s :%s\r\n", app.channel, text);
-    int ret = mbedtls_ssl_write(&g_ssl, (const unsigned char*)msg, strlen(msg));
-    if (ret <= 0) return false;
-    chat_push(app.nick, text);
-    return true;
 }
 
 /* Cache input display string with ellipsis (called when input changes) */
@@ -824,6 +685,11 @@ static void update_input_display(void) {
 
     C2D_Text txt;
     C2D_TextBuf buf = C2D_TextBufNew(512);
+    if (!buf) {
+        snprintf(app.input_display, sizeof(app.input_display), "%.44s", app.input);
+        app.input_display_dirty = false;
+        return;
+    }
     C2D_TextFontParse(&txt, app.font, buf, app.input);
     float w, h;
     C2D_TextGetDimensions(&txt, 0.38f, 0.38f, &w, &h);
@@ -841,6 +707,7 @@ static void update_input_display(void) {
         while (*p) {
             if ((*p & 0xC0) == 0x80) { p++; continue; }
             C2D_Text suffix_txt;
+            C2D_TextBufClear(buf);
             C2D_TextFontParse(&suffix_txt, app.font, buf, p);
             float suffix_w;
             C2D_TextGetDimensions(&suffix_txt, 0.38f, 0.38f, &suffix_w, &h);
@@ -865,6 +732,11 @@ static void update_search_display(void) {
 
     C2D_Text txt;
     C2D_TextBuf buf = C2D_TextBufNew(256);
+    if (!buf) {
+        snprintf(app.search_display, sizeof(app.search_display), "%.44s", app.channel_search);
+        app.search_display_dirty = false;
+        return;
+    }
     C2D_TextFontParse(&txt, app.font, buf, app.channel_search);
     float w, h;
     C2D_TextGetDimensions(&txt, 0.36f, 0.36f, &w, &h);
@@ -882,6 +754,7 @@ static void update_search_display(void) {
         while (*p) {
             if ((*p & 0xC0) == 0x80) { p++; continue; }
             C2D_Text suffix_txt;
+            C2D_TextBufClear(buf);
             C2D_TextFontParse(&suffix_txt, app.font, buf, p);
             float suffix_w;
             C2D_TextGetDimensions(&suffix_txt, 0.36f, 0.36f, &suffix_w, &h);
@@ -896,47 +769,6 @@ static void update_search_display(void) {
     app.search_display_dirty = false;
 }
 
-static void irc_poll(void) {
-    if (!app.irc_connected || !g_tls_ok) return;
-    char tmp[512];
-    int n = mbedtls_ssl_read(&g_ssl, (unsigned char*)tmp, sizeof(tmp)-1);
-    if (n == MBEDTLS_ERR_SSL_WANT_READ || n == 0) return;
-    if (n < 0) { LOG("IRC poll read err %d, reconnecting", n); irc_disconnect(); return; }
-    tmp[n] = 0;
-    // LOG("IRC rx: %.120s", tmp);  /* commented to keep the log small */
-    int copy = n;
-    if (app.irc_buf_len + copy >= IRC_BUF-1) copy = IRC_BUF-1-app.irc_buf_len;
-    memcpy(app.irc_buf + app.irc_buf_len, tmp, copy);
-    app.irc_buf_len += copy;
-    app.irc_buf[app.irc_buf_len] = 0;
-    char *start = app.irc_buf, *end;
-    while ((end = strstr(start, "\r\n"))) {
-        *end = 0;
-        if (strncmp(start, "PING", 4) == 0) {
-            char pong[64];
-            snprintf(pong, sizeof(pong), "PONG %s\r\n", start+5);
-            mbedtls_ssl_write(&g_ssl, (const unsigned char*)pong, strlen(pong));
-        } else if (strstr(start, "PRIVMSG")) {
-            char *ne = strchr(start+1,'!'), *ms = strstr(start," :");
-            if (ne && ms) {
-                char nn[32] = {0};
-                int nl = (int)(ne-(start+1)); if (nl > 31) nl = 31;
-                strncpy(nn, start+1, nl);
-                chat_push(nn, ms+2);
-            }
-        }
-        start = end+2;
-    }
-    int rem = app.irc_buf_len - (int)(start - app.irc_buf);
-    if (rem > 0) memmove(app.irc_buf, start, rem);
-    app.irc_buf_len = rem;
-    app.irc_buf[rem] = 0;
-}
-
-/* ═══════════════════════════════════════════════════════════
- * SOFTWARE KEYBOARD HELPER
- * ═══════════════════════════════════════════════════════════ */
-
 static bool swkbd_get(char *out, size_t len, const char *hint, bool password, const char *initial) {
     SwkbdState kb;
     swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, len-1);
@@ -946,7 +778,9 @@ static bool swkbd_get(char *out, size_t len, const char *hint, bool password, co
     swkbdSetButton(&kb, SWKBD_BUTTON_LEFT,  "Cancel", false);
     swkbdSetButton(&kb, SWKBD_BUTTON_RIGHT, "OK",     true);
     char tmp[len];
+    app.keyboard_active = true;
     SwkbdButton btn = swkbdInputText(&kb, tmp, len);
+    app.keyboard_active = false;
     if (btn == SWKBD_BUTTON_CONFIRM && tmp[0]) {
         strncpy(out, tmp, len-1); out[len-1] = 0; return true;
     }
@@ -957,44 +791,95 @@ static bool swkbd_get(char *out, size_t len, const char *hint, bool password, co
  * CHANNEL / SESSION HELPERS
  * ═══════════════════════════════════════════════════════════ */
 
-static void join_channel(const char *chan) {
-    /* Stop old video before starting a new channel */
-    video_stop();
-    /* Brief delay for hardware cleanup after repeated quality switches */
-    if (app.vid_ever_started) {
-        svcSleepThread(150000000LL);  /* 150ms */
-    }
-    app.vid_ever_started = false;
+static void start_stream(bool switching) {
+    const char *ch = app.channel[0] == '#' ? app.channel+1 : app.channel;
+    video_set_overlay(app.show_overlay);
+    app.vid_ever_started = video_start(ch, app.oauth, CLIENT_ID, (int)app.quality);
+    app.channel_loading = switching && app.vid_ever_started;
+    app.state = app.vid_ever_started ? STATE_WATCHING : STATE_ERROR;
+    if (!app.vid_ever_started) set_status("Video unavailable. Restart TwViewer.");
+}
 
-    irc_disconnect();
+/* APT also suspends us for the software keyboard. Signal only for HOME
+ * and sleep, and never join a thread or touch the SD card in the hook. */
+static void playback_lifecycle(APT_HookType event, void *unused) {
+    (void)unused;
+    if (app.keyboard_active || (event != APTHOOK_ONSUSPEND &&
+        event != APTHOOK_ONSLEEP && event != APTHOOK_ONEXIT)) return;
+    video_request_stop();
+    chat_request_stop();
+    app.discover_active = false;
+    app.resume_pending = true;
+}
+
+static void finish_quality_wait(void) {
+    app.changing_quality = false;
+}
+
+static void start_after_stop(void) {
+    bool login = app.state == STATE_LOGIN_DEVICE;
+    start_stream(true);
+    if (login) app.state = STATE_LOGIN_DEVICE;
+}
+
+/* Keep the UI responsive until the previous workers have finished. */
+static void restart_playback(bool resumed) {
+    if (!resumed) {
+        if (app.changing_quality) return;
+        app.changing_quality = true;
+        video_request_quality_stop();
+        return;
+    }
+    finish_quality_wait();
+    app.next_channel[0] = 0;
+    video_request_stop();
+    video_stop(false);
+    chat_stop();
+    join_worker(&app.discover_thread);
+    start_after_stop();
+}
+
+static void join_channel(const char *chan);
+
+static void poll_quality_change(void) {
+    if (!app.changing_quality || app.resume_pending) return;
+    if (video_stop_pending()) return;
+    if (app.next_channel[0]) {
+        char next[sizeof(app.next_channel)];
+        memcpy(next, app.next_channel, sizeof(next));
+        app.next_channel[0] = 0;
+        finish_quality_wait();
+        join_channel(next);
+        return;
+    }
+    video_stop(true);
+    start_after_stop();
+    finish_quality_wait();
+}
+
+static void join_channel(const char *chan) {
+    if (app.changing_quality) {
+        snprintf(app.next_channel, sizeof(app.next_channel), "%.47s", chan);
+        return;
+    }
+    video_request_stop();
+    chat_request_stop();
+    video_stop(false);
+    chat_stop();
     app.line_head = 0; app.line_count = 0;
     app.scroll_offset = 0; app.scroll_locked = false;
     memset(app.lines, 0, sizeof(app.lines));
     app.input[0] = '\0';
 
-    strncpy(app.channel, chan, 47); app.channel[47] = 0;
-    if (app.channel[0] != '#') {
-        char tmp[48]; snprintf(tmp, sizeof(tmp), "#%s", app.channel);
-        strncpy(app.channel, tmp, 47);
-    }
-
+    snprintf(app.channel, sizeof(app.channel), "#%.*s", (int)sizeof(app.channel)-2,
+             chan[0] == '#' ? chan + 1 : chan);
+    strcpy(app.stream_title, "No stream metadata yet");
     history_push(app.channel);
     save_settings();
-    chat_push("System", "Welcome to Twitch3DS!");
-    app.thumb_loaded = false;
     strcpy(app.stream_game, "Twitch");
     app.viewer_count = 0;
 
-    if (irc_connect()) {
-        app.state = STATE_WATCHING;
-        const char *ch = app.channel[0]=='#' ? app.channel+1 : app.channel;
-        app.channel_loading = true;
-        video_start(ch, app.oauth, CLIENT_ID, (int)app.quality);
-        app.vid_ever_started = true;
-    } else {
-        app.state = STATE_ERROR;
-        app.channel_loading = false;
-    }
+    start_stream(true);
     app.tab = TAB_CHAT;
 }
 
@@ -1004,9 +889,12 @@ static void join_channel(const char *chan) {
 
 static size_t curl_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
     CurlBuf *buf = (CurlBuf *)userdata;
+    if (size && nmemb > (1024 * 1024 - buf->len) / size) return 0;
     size_t incoming = size * nmemb;
     if (buf->len + incoming + 1 > buf->cap) {
-        size_t new_cap = buf->cap + incoming + 512;
+        size_t new_cap = buf->cap ? buf->cap : 512;
+        while (new_cap < buf->len + incoming + 1) new_cap *= 2;
+        if (new_cap > 1024 * 1024 + 1) new_cap = 1024 * 1024 + 1;
         char *tmp = realloc(buf->data, new_cap);
         if (!tmp) return 0;
         buf->data = tmp; buf->cap = new_cap;
@@ -1070,7 +958,7 @@ static void do_device_login_start(void) {
 
     char *resp = http_post(DCF_DEVICE_URL, post);
     if (!resp) {
-        set_status("DCF: network error");
+        set_status("Check your Wi-Fi connection");
         chat_push("System","Device login failed - check WiFi.");
         app.state = STATE_ERROR; return;
     }
@@ -1090,14 +978,14 @@ static void do_device_login_start(void) {
     free(resp);
 
     if (!ok) {
-        set_status("DCF: bad response from Twitch");
+        set_status("Twitch login unavailable");
         chat_push("System","Device login failed - unexpected response.");
         app.state = STATE_ERROR; return;
     }
 
-    strncpy(app.dcf.device_code, device_code, DCF_DEVICE_CODE_LEN-1);
-    strncpy(app.user_code, user_code,  sizeof(app.user_code)-1);
-    strncpy(app.verify_url, verify_uri, sizeof(app.verify_url)-1);
+    memcpy(app.dcf.device_code, device_code, sizeof(device_code));
+    memcpy(app.user_code, user_code, sizeof(user_code));
+    memcpy(app.verify_url, verify_uri, sizeof(verify_uri));
 
     int interval = interval_str[0] ? atoi(interval_str) : 5;
     if (interval < 1 || interval > DCF_MAX_INTERVAL) interval = 5;
@@ -1108,8 +996,6 @@ static void do_device_login_start(void) {
     app.dcf.start_tick     = osGetTime();
 
     set_status("Waiting for authorization...");
-    chat_push("System","Open the URL on your phone/PC and enter:");
-    chat_push("System", app.user_code);
 }
 
 static void dcf_poll_tick(void) {
@@ -1118,8 +1004,8 @@ static void dcf_poll_tick(void) {
 
     if ((int)((now - app.dcf.start_tick) / 1000) >= app.dcf.expires_in) {
         app.dcf.polling = false;
-        set_status("DCF: code expired - try again");
-        chat_push("System","Login code expired. Tap Device Code to retry.");
+        set_status("Login code expired. Try again.");
+        chat_push("System","Login code expired. Tap Login to retry.");
         app.state = STATE_ERROR; return;
     }
     if ((int)((now - app.dcf.last_poll_tick) / 1000) < app.dcf.interval) return;
@@ -1134,7 +1020,7 @@ static void dcf_poll_tick(void) {
         CLIENT_ID_OAUTH, DCF_SCOPES, app.dcf.device_code);
 
     char *resp = http_post(DCF_TOKEN_URL, post);
-    if (!resp) { set_status("DCF: poll failed, retrying..."); return; }
+    if (!resp) { set_status("Checking login again..."); return; }
 
     if (strstr(resp,"authorization_pending")) {
         free(resp); set_status("Waiting... open URL on your phone."); return;
@@ -1148,7 +1034,7 @@ static void dcf_poll_tick(void) {
             json_get_string(resp,"error",msg,sizeof(msg));
         free(resp);
         app.dcf.polling = false;
-        set_status("DCF error: %.60s", msg);
+        set_status("Login failed. %.60s", msg);
         chat_push("System","Login failed - try again.");
         app.state = STATE_ERROR; return;
     }
@@ -1159,7 +1045,7 @@ static void dcf_poll_tick(void) {
 
     if (!got || access_token[0] == '\0') {
         app.dcf.polling = false;
-        set_status("DCF: no token in response");
+        set_status("Login failed. Try again.");
         chat_push("System","Login failed - unexpected response.");
         app.state = STATE_ERROR; return;
     }
@@ -1168,7 +1054,9 @@ static void dcf_poll_tick(void) {
     CURL *curl = curl_easy_init();
     if (curl) {
         CurlBuf ubuf = { NULL, 0, 0 };
-        ubuf.data = malloc(512); ubuf.cap = 512; ubuf.data[0] = '\0';
+        ubuf.data = malloc(512);
+        if (!ubuf.data) { curl_easy_cleanup(curl); return; }
+        ubuf.cap = 512; ubuf.data[0] = '\0';
         char auth_hdr[DCF_TOKEN_LEN+32], cid_hdr[64];
         snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", access_token);
         snprintf(cid_hdr,  sizeof(cid_hdr),  "Client-Id: %s", CLIENT_ID_OAUTH);
@@ -1195,64 +1083,8 @@ static void dcf_poll_tick(void) {
     load_token();
     set_status("Logged in as %s!", app.nick);
     chat_push("System","Device login successful!");
-    chat_push("System", app.nick);
-    irc_disconnect();
-    if (irc_connect()) app.state = STATE_WATCHING;
-    else app.state = STATE_ERROR;
-}
-
-/* ═══════════════════════════════════════════════════════════
- * LIVE THUMBNAIL
- * ═══════════════════════════════════════════════════════════ */
-
-static void fetch_thumbnail(void) {
-    const char *ch = (app.channel[0] == '#') ? app.channel+1 : app.channel;
-    char url[256];
-    snprintf(url, sizeof(url),
-        "https://static-cdn.jtvnw.net/previews-ttv/live_user_%s-%dx%d.jpg",
-        ch, THUMB_W, THUMB_H);
-
-    CURL *curl = curl_easy_init();
-    if (!curl) return;
-    CurlBuf buf = { NULL, 0, 0 };
-    buf.data = malloc(128*1024); buf.cap = 128*1024;
-    if (!buf.data) { curl_easy_cleanup(curl); return; }
-    buf.data[0] = '\0';
-    curl_easy_setopt(curl, CURLOPT_URL,           url);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &buf);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT,        10L);
-    CURLcode res = curl_easy_perform(curl);
-    curl_easy_cleanup(curl);
-    if (res != CURLE_OK || buf.len == 0) { free(buf.data); return; }
-
-    int w, h, comp;
-    u8 *pixels = stbi_load_from_memory((const stbi_uc*)buf.data, (int)buf.len,
-                                        &w, &h, &comp, 4);
-    free(buf.data);
-    if (!pixels) return;
-
-    u8 *linear = linearAlloc(THUMB_TEX_W * THUMB_TEX_H * 4);
-    if (!linear) { stbi_image_free(pixels); return; }
-    memset(linear, 0, THUMB_TEX_W * THUMB_TEX_H * 4);
-    int cw  = w < THUMB_TEX_W ? w : THUMB_TEX_W;
-    int ch2 = h < THUMB_TEX_H ? h : THUMB_TEX_H;
-    for (int y = 0; y < ch2; y++)
-        memcpy(linear + y*THUMB_TEX_W*4, pixels + y*w*4, cw*4);
-    stbi_image_free(pixels);
-
-    GSPGPU_FlushDataCache(linear, THUMB_TEX_W * THUMB_TEX_H * 4);
-    C3D_SyncDisplayTransfer(
-        (u32*)linear,            GX_BUFFER_DIM(THUMB_TEX_W, THUMB_TEX_H),
-        (u32*)app.thumb_tex.data,GX_BUFFER_DIM(THUMB_TEX_W, THUMB_TEX_H),
-        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)  |
-        GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-        GX_TRANSFER_FLIP_VERT(1) |
-        GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
-    linearFree(linear);
-    app.thumb_loaded     = true;
-    app.thumb_last_tick  = osGetTime();
+    chat_stop();
+    app.state = STATE_WATCHING;
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -1265,6 +1097,11 @@ static void draw_top(void) {
     begin_text_frame();
     draw_rect(0, 0, TOP_W, TOP_H, C2D_Color32(8,8,16,255));
 
+    if (app.changing_quality) {
+        draw_text(106, 108, 0.48f, COL_WHITE,
+                  app.next_channel[0] ? "Changing channel..." : "Changing quality...");
+        return;
+    }
     if (app.state == STATE_LOGIN_DEVICE) {
         draw_text(10, 14, 0.52f, COL_PURPLE_LT, "Device Login");
 
@@ -1304,8 +1141,8 @@ static void draw_top(void) {
 
     } else {
         if (video_is_offline()) {
-            draw_text(60,  98, 0.55f, COL_RED,  "Channel is Offline");
-            draw_text(60, 122, 0.40f, COL_GRAY, "No live stream right now");
+            draw_text(60,  98, 0.55f, COL_RED,  "Stream unavailable");
+            draw_text(40, 122, 0.40f, COL_GRAY, "Check Wi-Fi or try a stream up to 360p");
             draw_text(50, 142, 0.36f, COL_GRAY_DK, "Open Channels tab to try another");
         } else if (app.vid_ever_started) {
             /*
@@ -1317,7 +1154,18 @@ static void draw_top(void) {
 
             /* Buffering spinner until the first real frame is on screen
              * (covers Twitch's ~15-25s preroll + download delay). */
-            if (!video_has_picture()) {
+            if (video_waiting_for_live()) {
+                draw_rect(78, 97, 244, 33, COL_OVERLAY);
+                draw_text(97, 106, 0.43f, COL_WHITE, "Waiting for live video...");
+            } else if (video_unsupported()) {
+                draw_rect(42, 97, 316, 33, COL_OVERLAY);
+                draw_text(56, 106, 0.40f, COL_WHITE, app.quality == QUAL_COMPAT ?
+                          "160p software unavailable. Try hardware." :
+                          "Unsupported video. Try another quality.");
+            } else if (video_recovering() && !video_buffering()) {
+                draw_rect(74, 97, 252, 33, COL_OVERLAY);
+                draw_text(121, 106, 0.43f, COL_WHITE, "Recovering video...");
+            } else if (!video_has_picture() || video_buffering()) {
                 int phase = (int)((osGetTime() / 100) % 8);
                 for (int i = 0; i < 8; i++) {
                     float ang = (float)i * (float)M_PI / 4.0f;
@@ -1335,9 +1183,6 @@ static void draw_top(void) {
                 draw_text_with_glow(TOP_W/2 - 32, 138, 0.40f,
                     C2D_Color32(0,0,0,150), COL_WHITE, "Buffering...");
             }
-        } else if (app.thumb_loaded) {
-            C2D_DrawImageAt(app.thumb_img, 0, (TOP_H - THUMB_H) / 2.0f,
-                            0.5f, NULL, 1.0f, 1.0f);
         } else {
             draw_text(120, 108, 0.55f, COL_GRAY, "[ LIVE VIDEO ]");
             draw_text( 60, 126, 0.40f, COL_GRAY, "Connecting...");
@@ -1349,7 +1194,7 @@ static void draw_top(void) {
         (app.state == STATE_WATCHING || app.state == STATE_ERROR)) {
         draw_rect(0, TOP_H-48, TOP_W, 48, COL_OVERLAY);
         draw_rect(0, TOP_H-48, TOP_W,  1, COL_DIVIDER);
-        char info1[96], info2[128], vc[32];
+        char info1[128], info2[128], vc[32];
         snprintf(info1, sizeof(info1), "%s | %s",
                  app.channel[0] ? app.channel : "No channel",
                  app.stream_game[0] ? app.stream_game : "Twitch");
@@ -1403,7 +1248,7 @@ static void draw_discover_tab(void) {
 
     if (channel_count == 0 && !loading) {
         draw_text(4, y, 0.34f, COL_GRAY,
-                  app.logged_in ? "Tap Refresh to load channels" : "Log in in Settings to browse channels");
+                  app.logged_in ? "Tap Refresh to load channels" : "Sign in through Settings to browse channels");
         return;
     }
 
@@ -1436,7 +1281,10 @@ static void draw_discover_tab(void) {
 
 static void draw_chat_tab(void) {
     draw_rect(0, CHAT_TOP, BOT_W, CHAT_BOT-CHAT_TOP, COL_CHAT_BG);
-    int vis   = VISIBLE_LINES; if (vis > MAX_LINES) vis = MAX_LINES;
+    const char *status = chat_status();
+    int vis = VISIBLE_LINES - (status[0] ? 1 : 0);
+    if (vis > MAX_LINES) vis = MAX_LINES;
+    if (status[0]) draw_text(CHAT_LEFT, CHAT_BOT-16, 0.34f, COL_YELLOW, status);
     int total = app.line_count;
     int max_off = (total > vis) ? (total-vis) : 0;
     if (app.scroll_offset > max_off) app.scroll_offset = max_off;
@@ -1536,7 +1384,7 @@ static void draw_channels_tab(void) {
     }
 
     draw_rect(0, INPUT_BAR_Y, BOT_W, INPUT_BAR_H, COL_INPUT_BG);
-    char cur[64];
+    char cur[80];
     snprintf(cur, sizeof(cur), "Now: %s | A=Join X=Search",
              app.channel[0] ? app.channel : "none");
     draw_text(4, INPUT_BAR_Y+6, 0.36f, COL_GRAY, cur);
@@ -1591,22 +1439,21 @@ static void draw_settings_tab(void) {
     for (int i = 0; i < QUAL_COUNT; i++) {
         bool is_sel = (app.quality == (VideoQuality)i);
         u32 bg = is_sel ? COL_PURPLE : COL_GRAY_DK;
-        int btn_w = (i == 2) ? 110 : 52;  /* Ad-Free button wider */
-        draw_rect(4+i*58, y, btn_w, 16, bg);
+        int btn_w = quality_x[i+1] - quality_x[i] - 4;
+        draw_rect(quality_x[i], y, btn_w, 16, bg);
         /* Draw border on selected */
         if (is_sel) {
-            draw_rect(4+i*58, y, btn_w, 1, COL_PURPLE_LT);
-            draw_rect(4+i*58, y+15, btn_w, 1, COL_PURPLE_LT);
-            draw_rect(4+i*58, y, 1, 16, COL_PURPLE_LT);
-            draw_rect(4+i*58+btn_w-1, y, 1, 16, COL_PURPLE_LT);
+            draw_rect(quality_x[i], y, btn_w, 1, COL_PURPLE_LT);
+            draw_rect(quality_x[i], y+15, btn_w, 1, COL_PURPLE_LT);
+            draw_rect(quality_x[i], y, 1, 16, COL_PURPLE_LT);
+            draw_rect(quality_x[i]+btn_w-1, y, 1, 16, COL_PURPLE_LT);
         }
-        draw_text_cached(&app.text_cache.quality_btns[i], 8+i*58, y+3, 0.34f, COL_WHITE);
+        draw_text_cached(&app.text_cache.quality_btns[i], quality_x[i]+3, y+3, 0.32f, COL_WHITE);
     }
     y += 18;
-    draw_text_cached(&app.text_cache.settings_tip, 4, y, 0.30f, COL_GRAY_DK);
-    y += 4;
+    draw_text_cached(&app.text_cache.settings_tip, 4, y, 0.30f, COL_GRAY);
     draw_rect(0, INPUT_BAR_Y, BOT_W, INPUT_BAR_H, COL_INPUT_BG);
-    draw_text_cached(&app.text_cache.settings_footer, 4, INPUT_BAR_Y+6, 0.34f, COL_GRAY);
+    draw_text_cached(&app.text_cache.settings_footer, 6, INPUT_BAR_Y+6, 0.33f, COL_GRAY);
 }
 
 static void draw_bot(void) {
@@ -1622,7 +1469,7 @@ static void draw_bot(void) {
     }
 
     /* Loading indicator overlay */
-    if (app.channel_loading) {
+    if (app.channel_loading && app.tab != TAB_SETTINGS && !video_waiting_for_live()) {
         draw_text(BOT_W/2 - 60, BOT_H/2, 0.5f, COL_YELLOW, "Loading stream...");
     }
 }
@@ -1671,14 +1518,14 @@ static void handle_touch(touchPosition *t) {
         case TAB_CHAT:
             if (touch_in(t, BOT_W-46, INPUT_BAR_Y+2, 44, INPUT_BAR_H-4)) {
                 if (app.input[0]) {
-                    if (irc_send_msg(app.input)) {
+                    if (chat_send(app.input)) {
                         app.input[0] = '\0';
                         app.input_display_dirty = true;
                     }
                 } else {
                     char tmp[128] = {0};
                     if (swkbd_get(tmp, sizeof(tmp), "Type a message", false, app.input)) {
-                        strncpy(app.input, tmp, sizeof(app.input)-1);
+                        snprintf(app.input, sizeof(app.input), "%s", tmp);
                         app.input_display_dirty = true;
                     }
                 }
@@ -1687,7 +1534,7 @@ static void handle_touch(touchPosition *t) {
             if (touch_in(t, 2, INPUT_BAR_Y+2, BOT_W-52, INPUT_BAR_H-4)) {
                 char tmp[128] = {0};
                 if (swkbd_get(tmp, sizeof(tmp), "Type a message", false, app.input)) {
-                    strncpy(app.input, tmp, sizeof(app.input)-1);
+                    snprintf(app.input, sizeof(app.input), "%s", tmp);
                     app.input_display_dirty = true;
                 }
                 return;
@@ -1713,7 +1560,7 @@ static void handle_touch(touchPosition *t) {
                 } else {
                     char tmp[48] = {0};
                     if (swkbd_get(tmp, sizeof(tmp), "Enter channel name (no #)", false, app.channel_search)) {
-                        strncpy(app.channel_search, tmp, sizeof(app.channel_search)-1);
+                        snprintf(app.channel_search, sizeof(app.channel_search), "%s", tmp);
                         app.search_display_dirty = true;
                         /* Auto-submit if search filled */
                         if (app.channel_search[0]) {
@@ -1730,7 +1577,7 @@ static void handle_touch(touchPosition *t) {
             if (touch_in(t, 2, (int)y, BOT_W-52, 18)) {
                 char tmp[48] = {0};
                 if (swkbd_get(tmp, sizeof(tmp), "Enter channel name (no #)", false, app.channel_search)) {
-                    strncpy(app.channel_search, tmp, sizeof(app.channel_search)-1);
+                    snprintf(app.channel_search, sizeof(app.channel_search), "%s", tmp);
                     app.search_display_dirty = true;
                     /* Auto-submit if search filled */
                     if (app.channel_search[0]) {
@@ -1766,9 +1613,13 @@ static void handle_touch(touchPosition *t) {
                 swkbdSetButton(&swkbd, SWKBD_BUTTON_RIGHT, "Yes", true);
                 swkbdSetFeatures(&swkbd, SWKBD_FIXED_WIDTH);
                 char dummy[4] = {0};
+                app.keyboard_active = true;
                 SwkbdButton pressed = swkbdInputText(&swkbd, dummy, sizeof(dummy));
+                app.keyboard_active = false;
                 if (pressed == SWKBD_BUTTON_RIGHT) {
                     app.history_count = 1;
+                    app.history_sel = 0;
+                    app.channels_scroll_offset = 0;
                     strncpy(app.history[0].name, app.channel, 47);
                     app.history[0].name[47] = 0;
                     app.history[0].is_live = false;
@@ -1779,6 +1630,7 @@ static void handle_touch(touchPosition *t) {
             break;
         }
         case TAB_SETTINGS: {
+            if (t->py >= INPUT_BAR_Y) break;
             float y = CHAT_TOP + 6 + 18 + 20;
             if (app.logged_in) {
                 if (touch_in(t, 4, (int)y, 100, 20)) do_logout();
@@ -1806,12 +1658,15 @@ static void handle_touch(touchPosition *t) {
             }
             y += 32;
             for (int i = 0; i < QUAL_COUNT; i++) {
-                int btn_w = (i == 2) ? 110 : 52;  /* Ad-Free button wider */
-                if (touch_in(t, 4+i*58, (int)y, btn_w, 16)) {
-                    if (app.quality != (VideoQuality)i) {
+                int btn_w = quality_x[i+1] - quality_x[i] - 4;
+                if (touch_in(t, quality_x[i], (int)y, btn_w, 16)) {
+                    if (!app.changing_quality && app.quality != (VideoQuality)i) {
                         app.quality = (VideoQuality)i;
-                        save_settings();
-                        set_status("Quality saved — rejoin channel to apply");
+                        if (app.quality != QUAL_COMPAT) {
+                            app.saved_quality = app.quality;
+                            save_settings();
+                        }
+                        restart_playback(false);
                     }
                 }
             }
@@ -1877,7 +1732,7 @@ static void handle_buttons(u32 kDown) {
             if (kDown & KEY_A) {
                 char tmp[128] = {0};
                 if (swkbd_get(tmp, sizeof(tmp), "Type a message", false, app.input)) {
-                    strncpy(app.input, tmp, sizeof(app.input)-1);
+                    snprintf(app.input, sizeof(app.input), "%s", tmp);
                     app.input_display_dirty = true;
                 }
             }
@@ -1910,7 +1765,7 @@ static void handle_buttons(u32 kDown) {
             if (kDown & KEY_X) {
                 char tmp[48] = {0};
                 if (swkbd_get(tmp, sizeof(tmp), "Enter channel name (no #)", false, app.channel_search)) {
-                    strncpy(app.channel_search, tmp, sizeof(app.channel_search)-1);
+                    snprintf(app.channel_search, sizeof(app.channel_search), "%s", tmp);
                     app.search_display_dirty = true;
                     /* Auto-submit if search filled */
                     if (app.channel_search[0]) {
@@ -1934,28 +1789,64 @@ static void handle_buttons(u32 kDown) {
  * MAIN
  * ═══════════════════════════════════════════════════════════ */
 
+/* citro2d represents the shared font with a NULL C2D_Font. A console
+ * already using the requested font normally takes that path. */
+static const char *init_ui(void) {
+    app.top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+    app.bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    if (!app.top || !app.bot) return "Screen allocation failed";
+    app.font = C2D_FontLoadSystem(CFG_REGION_USA);
+    if (!app.font && !fontGetSystemFont()) return "System font unavailable";
+    app.tbuf = C2D_TextBufNew(16384);
+    app.cache_tbuf = C2D_TextBufNew(2048);
+    if (!app.tbuf || !app.cache_tbuf) return "Text allocation failed";
+    return NULL;
+}
+
+/* libctru's console uses its own bitmap font. Graphics must still be
+ * running, but this screen does not require citro2d or a shared font. */
+static void startup_error(const char *reason) {
+    consoleInit(GFX_BOTTOM, NULL);
+    printf(APP_LABEL "\n\n%s\n\nPress START to close.\n", reason);
+    while (aptMainLoop()) {
+        hidScanInput();
+        if (hidKeysDown() & KEY_START) break;
+        gspWaitForVBlank();
+    }
+}
+
 int main(void) {
+    bool hooked = false;
+    aptHookCookie lifecycle;
     osSetSpeedupEnable(true);  /* New3DS 804 MHz — big win for TLS+decode */
     gfxInitDefault();
     video_mvd_preinit();  /* MVD must init BEFORE citro3d claims GPU */
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) {
+        video_exit();
+        startup_error("3D graphics initialization failed");
+        gfxExit();
+        return 1;
+    }
+    if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) {
+        video_exit();
+        C3D_Fini();
+        startup_error("2D graphics initialization failed");
+        gfxExit();
+        return 1;
+    }
     C2D_Prepare();
     romfsInit();
     cfguInit();
     acInit();
-    socInit((u32*)memalign(0x1000, 0x100000), 0x100000);
-    curl_global_init(CURL_GLOBAL_ALL);
+    u32 *soc_buffer = memalign(0x1000, 0x100000);
+    bool soc_ok = soc_buffer && R_SUCCEEDED(socInit(soc_buffer, 0x100000));
+    bool curl_ok = soc_ok && curl_global_init(CURL_GLOBAL_ALL) == CURLE_OK;
     video_init();
+    mkdir_config();
+    const char *error = !soc_ok ? "Socket initialization failed" :
+                        !curl_ok ? "HTTP initialization failed" : init_ui();
+    if (error) goto shutdown;
 
-    app.top  = C2D_CreateScreenTarget(GFX_TOP,    GFX_LEFT);
-    app.bot  = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
-    app.font = C2D_FontLoadSystem(CFG_REGION_USA);
-    app.tbuf = C2D_TextBufNew(16384);
-    app.cache_tbuf = C2D_TextBufNew(2048);  /* Separate buffer for cached static text */
-
-    app.sock              = -1;
-    app.irc_connected     = false;
     app.tab               = TAB_DISCOVER;  /* Start on discover tab */
     app.state             = STATE_ERROR;
     app.line_head         = 0;
@@ -1976,32 +1867,21 @@ int main(void) {
     app.discover_last_fetch = 0;
     app.discover_loading  = false;
     app.discover_status[0] = 0;
-    app.discover_cancel   = false;
+    app.discover_active   = false;
     LightLock_Init(&app.discover_lock);
     app.discover_thread   = NULL;
     memset(app.discover_list, 0, sizeof(app.discover_list));
     memset(app.lines,  0, sizeof(app.lines));
     memset(app.input,  0, sizeof(app.input));
     memset(app.channel_search, 0, sizeof(app.channel_search));
-    app.thumb_loaded     = false;
-    app.thumb_last_tick  = 0;
-    C3D_TexInit(&app.thumb_tex, THUMB_TEX_W, THUMB_TEX_H, GPU_RGBA8);
-    C3D_TexSetFilter(&app.thumb_tex, GPU_LINEAR, GPU_LINEAR);
-    app.thumb_st  = (Tex3DS_SubTexture){ THUMB_W, THUMB_H,
-        0.0f, (float)THUMB_H/THUMB_TEX_H,
-        (float)THUMB_W/THUMB_TEX_W, 0.0f };
-    app.thumb_img = (C2D_Image){ &app.thumb_tex, &app.thumb_st };
-
     memset(&app.dcf, 0, sizeof(app.dcf));
     strcpy(app.stream_title, "No stream metadata yet");
     strcpy(app.stream_game,  "Twitch");
     app.viewer_count = 0;
 
-    mkdir_config();
-    { FILE *f = fopen("/config/twitch3ds.log","w"); if(f) fclose(f); }
-    LOG("=== twitch3ds start ===");
     load_token();
     load_settings();
+    app.saved_quality = app.quality;
     audio_set_compressor(app.audio_compressor);
     audio_set_volume_level(app.audio_volume_level);
     load_history();
@@ -2010,18 +1890,9 @@ int main(void) {
     if (app.logged_in)
         fetch_discover_channels();
 
-    chat_push("System","Welcome to Twitch3DS!");
-    chat_push("System","Device Code login now available.");
-
-    if (irc_connect()) {
-        app.state = STATE_WATCHING;
-        const char *ch = app.channel[0]=='#' ? app.channel+1 : app.channel;
-        video_start(ch, app.oauth, CLIENT_ID, (int)app.quality);
-        app.vid_ever_started = true;
-    } else {
-        app.state = STATE_ERROR;
-    }
-
+    aptHook(&lifecycle, playback_lifecycle, NULL);
+    hooked = true;
+    start_stream(false);
     while (aptMainLoop()) {
         hidScanInput();
         u32 kDown = hidKeysDown();
@@ -2029,6 +1900,11 @@ int main(void) {
         hidTouchRead(&touch);
 
         if (kDown & KEY_START) break;
+        if (app.resume_pending) {
+            app.resume_pending = false;
+            restart_playback(true);
+            if (app.tab == TAB_DISCOVER && app.logged_in) open_discover_tab();
+        }
 
         /* Initialize text cache on first frame */
         if (!app.text_cache.initialized) init_text_cache();
@@ -2040,26 +1916,25 @@ int main(void) {
         if (is_touching && !was_touching) handle_touch(&touch);
         was_touching = is_touching;
 
+        if (aptShouldClose()) break;
         if (app.dcf.polling) dcf_poll_tick();
 
-        /* IRC reconnect — does NOT restart video */
-        if (app.state == STATE_WATCHING && !app.irc_connected) {
-            LOG("main: IRC not connected, reconnecting...");
-            if (irc_connect()) set_status("IRC reconnected");
-        }
-
-        /* IRC polling throttled to 30Hz (every 2 frames) for performance */
-        if (app.state == STATE_WATCHING && (app.frame_count % 2) == 0) irc_poll();
+        video_set_overlay(app.show_overlay);
+        /* Even a failed login or unavailable stream must not stop an
+         * existing chat connection from handling keepalives. */
+        if ((app.frame_count % 2) == 0)
+            chat_tick(app.channel, app.nick, app.oauth, app.logged_in);
 
         /* pick up fresh stream metadata from the video thread */
         video_poll_meta(app.stream_title, sizeof(app.stream_title),
                         app.stream_game,  sizeof(app.stream_game),
                         &app.viewer_count);
 
-        video_upload_frame();
+        poll_quality_change();
+        if (!app.changing_quality) video_upload_frame();
 
         /* Clear loading indicator once first frame ready */
-        if (app.channel_loading && video_has_picture()) {
+        if (app.channel_loading && (video_has_picture() || video_is_offline() || video_unsupported())) {
             app.channel_loading = false;
         }
 
@@ -2071,25 +1946,30 @@ int main(void) {
         app.frame_count++;
     }
 
-    save_settings();
-    irc_disconnect();
-    if (app.discover_thread) {
-        app.discover_cancel = true;
-        threadJoin(app.discover_thread, U64_MAX);
-        threadFree(app.discover_thread);
-        app.discover_thread = NULL;
-    }
+shutdown:
+    /* Signal every worker before doing any SD I/O or waiting for a join. */
+    video_request_stop();
+    chat_request_stop();
+    app.discover_active = false;
+    if (hooked) aptUnhook(&lifecycle);
+    finish_quality_wait();
     video_exit();
-    curl_global_cleanup();
-    C2D_TextBufDelete(app.cache_tbuf);
-    C2D_TextBufDelete(app.tbuf);
-    C2D_FontFree(app.font);
+    chat_stop();
+    join_worker(&app.discover_thread);
+    if (curl_ok) curl_global_cleanup();
+    /* No worker or curl handle owns a socket now. Release any remaining
+     * sockets belonging to this process before terminating the SOC service. */
+    if (soc_ok) SOCU_CloseSockets();
+    if (app.cache_tbuf) C2D_TextBufDelete(app.cache_tbuf);
+    if (app.tbuf) C2D_TextBufDelete(app.tbuf);
+    if (app.font) C2D_FontFree(app.font);
     C2D_Fini();
     C3D_Fini();
+    if (error) startup_error(error);
     gfxExit();
-    socExit();
+    if (!soc_ok || R_SUCCEEDED(socExit())) free(soc_buffer);
     acExit();
     cfguExit();
     romfsExit();
-    return 0;
+    return error ? 1 : 0;
 }

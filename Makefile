@@ -10,11 +10,11 @@ TOPDIR ?= $(CURDIR)
 include $(DEVKITARM)/3ds_rules
 
 #---------------------------------------------------------------------------------
-APP_TITLE   := TwViewer
+APP_TITLE   := TwViewer 1.0.8
 APP_DESC    := Twitch viewer for New 3DS
-APP_AUTHOR  := gamerboyrts
+APP_AUTHOR  := TwViewer
 
-TARGET      := twviewer
+TARGET      := twviewer-1.0.8
 BUILD       := build
 SOURCES     := source
 DATA        := data
@@ -25,16 +25,16 @@ ICON        := $(TOPDIR)/icon.png
 #---------------------------------------------------------------------------------
 ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
-CFLAGS   := -g -Wall -O2 -fomit-frame-pointer -ffunction-sections \
+CFLAGS   := -Wall -O2 -fomit-frame-pointer -ffunction-sections \
              $(ARCH) $(INCLUDE) -D__3DS__ -DNEW3DS
 
 CFLAGS   += $(foreach dir,$(LIBDIRS),-I$(dir)/include)
 
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
-ASFLAGS  := -g $(ARCH)
+ASFLAGS  := $(ARCH)
 
-LDFLAGS  = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS  = -specs=3dsx.specs $(ARCH) -Wl,-Map,$(notdir $*.map)
 
 #---------------------------------------------------------------------------------
 # ffmpeg for AAC audio decode

@@ -1,4 +1,4 @@
-# Publish allowlist: source, screenshots, build inputs, and packaging metadata.
+# Publish only project sources, documentation and build inputs.
 /*
 !/.gitignore
 !/Makefile
@@ -6,52 +6,88 @@
 !/README.md
 !/icon.png
 !/source/
-!/source/**
-!/screenshot/
-!/screenshot/**
+/source/*
+!/source/*.c
+!/source/*.h
 !/library/
-!/library/**
+/library/*
+!/library/include/
+!/library/lib/
+/library/include/**
+!/library/include/**/
+!/library/include/**/*.h
+/library/lib/*
+!/library/lib/*.a
 !/romfs/
-!/romfs/**
+/romfs/*
+!/romfs/.gitkeep
+!/screenshot/
+/screenshot/*
+!/screenshot/buffering.png
+!/screenshot/chat.png
+!/screenshot/DiscoverTab.png
+!/screenshot/setting.png
+!/screenshot/topscreen.png
+!/screenshot/v0.5.1_settingtab.png
 !/cia-build/
-!/cia-build/**
-
-# Local CIA tools and generated packaging work.
+/cia-build/*
+!/cia-build/README.md
+!/cia-build/app.rsf
+!/cia-build/build_cia.ps1
+!/cia-build/meta/
+/cia-build/meta/*
+!/cia-build/meta/banner.png
+!/cia-build/meta/banner.wav
+!/cia-build/meta/icon.png
+!/cia-build/tools/
 /cia-build/tools/*
 !/cia-build/tools/README.md
-/cia-build/work/
 
-# Generated build and release artifacts.
-build/
+# Local builds, host checks and packaging work.
+/tests/
+/build/
+/cia-build/work/
+*.o
+*.d
+*.map
 *.elf
 *.3dsx
 *.smdh
 *.cia
 *.cci
 *.3ds
+*.zip
+*.exe
+*.dll
+*.pyc
+__pycache__/
 
-# Local configuration, logs, notes, references, and old builds.
-/app_icon.png
-/meta/
-.cl*de/
-CL*UDE.md
-openspec/
-reference/
+# Local installers and generated QR images.
+/Show-TwViewer*-FBI-QR.cmd
+/TwViewer*-FBI.py
+/TwViewer*-FBI-QR.png
+/*-qr.png
+/release/
+/dist/
+
+# Private settings, logs, dumps and local notes.
 config/
-OLD BUILD 2.0/
-build_log.txt
-BUILDLOG.md
-twitchadblocker
-*.log
-
-# Editor and OS files.
-.vscode/
-*.swp
-Thumbs.db
-.DS_Store
-
-# Crash dumps and runtime-generated config.
 dumps/
+*.log
+*.log.*
+*.dmp
+*.env
+.env.*
+*.local
 twitch_token.txt
 twitch_settings.txt
 twitch_channels.txt
+twviewer-*-settings.txt
+twviewer-*-history.txt
+build_log.txt
+BUILDLOG.md
+*.swp
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
